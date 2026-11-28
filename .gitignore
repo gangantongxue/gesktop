@@ -1,0 +1,11 @@
+# 本地构建产物
+*.exe
+*.test
+*.out
+
+# 测试临时输出
+test-*.txt
+
+# 系统文件
+Thumbs.db
+.DS_Store
