@@ -66,10 +66,6 @@ func runApp() {
 		}
 		controller = guard
 
-		if err := mygo.GlobalShortcut.Register("Ctrl+Alt+Shift+Q", func() { mygo.App.Quit() }); err != nil {
-			slog.Warn("register quit shortcut", "err", err)
-		}
-
 		desktop.NewWindow(desktopui.Root)
 	})
 

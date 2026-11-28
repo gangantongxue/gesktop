@@ -68,7 +68,8 @@ Gesktop 要以全屏 app 的形式实现一个自定义桌面系统：
 cmd/gesktop              程序入口；同时承载 guard 模式
 internal/taskbar         任务栏快照、隐藏、恢复、guard 和 controller
 internal/desktop         主窗口配置
-internal/ui              Native UI 根视图
+internal/ui              Native UI 根视图与顶部状态栏
+internal/ui/assets       状态栏菜单图标 SVG 资源（黑/白两版）
 docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 ```
 
@@ -83,7 +84,7 @@ docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 7. guard 异常退出时由主进程恢复窗口并清理状态文件；
 8. 下次启动发现上次残留状态且 owner 已不存在时先恢复再继续。
 
-开发退出快捷键：`Ctrl+Alt+Shift+Q`。
+退出入口：顶部状态栏左侧图标的菜单 →「退出 Gesktop」，这是用户主动退出的唯一方式，不注册退出快捷键。
 
 ## 安全与可靠性边界
 
