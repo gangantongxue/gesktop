@@ -62,6 +62,19 @@ Gesktop 要以全屏 app 的形式实现一个自定义桌面系统：
 
 “让出位置”表示应用和游戏可以覆盖 Gesktop，不表示恢复 Windows 默认桌面。
 
+### NVIDIA overlay profile（当前手动阶段）
+
+当前阶段程序始终以全屏窗口运行；NVIDIA overlay 由本地手动写入的 per-app profile 关闭，不在程序启动阶段修改 NVIDIA 配置。
+
+- profile 名：`Gesktop`；
+- 应用名：`gesktop.exe`；
+- 设置：`0x809D5F60 = 0x10000000`（仅对该程序关闭 NVIDIA App overlay）；
+- 需要管理员权限；可用 NVAPI DRS 写入，或在 NVIDIA Profile Inspector 中创建同名 profile 并添加该 exe 后设置上述值；
+- profile 写入后，NVIDIA App 不再把 Gesktop 识别为运行中的游戏，菜单反复打开也不会再出现 “按 Alt+Z” 提示；
+- 驱动更新可能重置 profile；未应用 profile 时 NVIDIA 仍可能误判，需要重新应用。
+
+安装器加入后，由安装器在管理员上下文中写入同一个 profile；程序启动阶段不做 NVIDIA 配置修改。详细手动步骤见 `docs/NVIDIA_OVERLAY_PROFILE.md`。
+
 ## 目录职责
 
 ```text
@@ -71,6 +84,7 @@ internal/desktop         主窗口配置
 internal/ui              Native UI 根视图与顶部状态栏
 internal/ui/assets       状态栏菜单图标 SVG 资源（黑/白两版）
 docs/PROJECT_CONTEXT.md  本文件，项目全局信息
+docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 ```
 
 ## 生命周期契约
@@ -101,7 +115,8 @@ docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 - guard 自身也被强杀且用户不再启动 Gesktop 时的立即恢复；
 - 蓝屏、断电等系统级异常；
 - 阻止 `Alt+Tab`、`Ctrl+Alt+Del`、锁屏、任务管理器；
-- 阻止独占全屏游戏临时接管显示。
+- 阻止独占全屏游戏临时接管显示；
+- profile 未应用或驱动更新重置 profile 时，NVIDIA overlay 不再误判 Gesktop。
 
 如果需要上述绝对恢复，需要额外的系统服务或计划任务，当前阶段不做。
 
@@ -118,7 +133,9 @@ docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 7. 启动前任务栏隐藏，退出后保持隐藏；
 8. guard 启动失败时不留下隐藏任务栏；
 9. 打开普通窗口应用时，未覆盖区域仍是 Gesktop；
-10. 全屏游戏退出后回到 Gesktop。
+10. 全屏游戏退出后回到 Gesktop；
+11. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示；
+12. 驱动更新或 profile 被移除后，重新应用并确认全屏菜单不再触发提示。
 
 ## 文档维护规则
 
