@@ -3,9 +3,11 @@ package desktopui
 import (
 	_ "embed"
 
+	"gesktop/internal/ui/components"
 	"gesktop/internal/wallpaper"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -64,28 +66,51 @@ func (m tileWallpaper) PaintMaterial(p *ui.Painter, box ui.Rect, _ [4]float32) {
 	})
 }
 
-// Root 绘制全屏桌面：背景位于状态栏下方，菜单可手动刷新背景。
+// Root 绘制全屏桌面：先画系统壁纸，再在其上放液态玻璃状态栏。
+// 玻璃采样的是窗口内已绘制的像素，所以状态栏必须在壁纸之后构建。
 func Root(c *ui.Context) {
+	// 先注册并套用全局字体，后面创建的菜单、提示都会继承它。
+	applyFont(c)
 	drawWallpaper(c)
 
 	t := c.Theme()
 
-	// 主题决定菜单控件配色，选用相应颜色的图标，避免图标与背景同色。
+	// 主题决定菜单图标配色，避免图标与背景同色。
 	menuIcon := menuBlack
 	if t.Dark {
 		menuIcon = menuWhite
 	}
 
+	const barRadius = 10
+	barSpec := components.ToolbarSpec()
+	// 状态栏贴住屏幕顶部：上边两角保持直角，只有下边两角为圆角。
+	// 小尺寸 pane 下 mygo 的 Clarity 不参与调色，用 Clear 材质让壁纸透出来，
+	// 避免 Regular 的磨砂把状态栏染白。低透明度白色 Tint 只轻微抬亮玻璃，
+	// 让黑色图标在任何壁纸上都保有对比度，同时保留壁纸纹理。
+	barSpec.Style = glass.Clear
+	barSpec.Tint = ui.RGBA(255, 255, 255, 0.3)
+	barSpec.Radius = barRadius
+
+	// 菜单面板沿用同一套材质与 Tint，展开后与状态栏的通透度一致。
+	menuSpec := components.PanelSpec()
+	menuSpec.Style = glass.Clear
+	menuSpec.Tint = ui.RGBA(255, 255, 255, 0.3)
+
 	ui.Column(c).Fill().Children(func() {
-		// 顶部状态栏：左端的图标按钮打开应用菜单，作为唯一的退出入口。
-		ui.Row(c).FillWidth().Height(32).Padding(0, 8).
-			Background(t.Surface).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			menu := ui.ButtonBase(c).Label("主菜单").Tooltip("主菜单").Padding(4).Radius(6).Children(func() {
-				ui.Image(c, menuIcon).Size(18, 18)
-			})
+		// 顶部状态栏是一块静止的玻璃表面，采样下方已绘制的系统壁纸。
+		// 左右留 8 的内边距，图标不贴屏幕边缘。
+		components.GlassSurface(c, barSpec, func(c *ui.Context) {
+			// 表面内部不画常驻描边/填充，只在悬停时给浅高亮，避免再出现一层框。
+			// Column 的子元素默认横向拉伸；AlignSelf(Start) 让按钮按内容宽度靠左。
+			menu := ui.ButtonBase(c).Label("主菜单").Tooltip("主菜单").
+				Padding(2).Radius(6).AlignSelf(ui.Start)
 			if menu.Hovered() {
 				menu.Background(t.SurfaceHover)
 			}
+			menu.Children(func() {
+				// SVG 原生尺寸是 24，按原尺寸显示更清晰。
+				ui.Image(c, menuIcon).Size(24, 24)
+			})
 			menu.PopoverMenuButton(func(m *ui.Menu) {
 				if m.Item("刷新背景").Chosen() {
 					// 手动刷新：重新读取系统设置后请求一帧，不影响静息时的绘制成本。
@@ -95,7 +120,12 @@ func Root(c *ui.Context) {
 				if m.Item("退出 Gesktop").Chosen() {
 					mygo.App.Quit()
 				}
-			})
-		})
+			}, components.GlassMenuOptions(menuSpec, func(item ui.Element) {
+				// 菜单文字从默认 400 提到 500：拉丁用 JetBrains Mono Medium，
+				// 中文回退到 Sarasa Mono SC SemiBold，整体略粗但不显笨重。
+				item.FontWeight(500)
+			}))
+		}).FillWidth().Height(32).Radius(0, 0, barRadius, barRadius).Padding(0, 8).
+			Justify(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border)
 	})
 }
