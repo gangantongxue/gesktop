@@ -2,6 +2,7 @@ package desktopui
 
 import (
 	_ "embed"
+	"runtime/debug"
 
 	"gesktop/internal/ui/components"
 	"gesktop/internal/wallpaper"
@@ -10,6 +11,10 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
+
+// devGCItem 暴露开发阶段的手动 GC 入口，用来观察 GC 后的真实内存占用。
+// 发布前删除此常量以及主菜单里的「触发 GC（开发）」菜单项。
+const devGCItem = true
 
 // 两套菜单图标分别用于浅色和深色背景，均只解析一次。
 //
@@ -109,6 +114,11 @@ func Root(c *ui.Context) {
 					// 手动刷新：重新读取系统设置后请求一帧，不影响静息时的绘制成本。
 					wallpaper.Refresh()
 					c.Invalidate()
+				}
+				if devGCItem && m.Item("触发 GC（开发）").Chosen() {
+					// FreeOSMemory 会先执行一次 GC，再把空闲内存归还给系统，
+					// 这样任务管理器里看到的是 GC 后的真实占用。
+					debug.FreeOSMemory()
 				}
 				if m.Item("退出 Gesktop").Chosen() {
 					mygo.App.Quit()
