@@ -10,6 +10,7 @@ import (
 	"gesktop/internal/desktop"
 	"gesktop/internal/taskbar"
 	desktopui "gesktop/internal/ui"
+	"gesktop/internal/wallpaper"
 
 	"github.com/egoist/mygo"
 )
@@ -66,6 +67,8 @@ func runApp() {
 		}
 		controller = guard
 
+		// 启动时同步读取一次系统背景；之后只由主菜单的「刷新背景」触发。
+		wallpaper.Refresh()
 		desktop.NewWindow(desktopui.Root)
 	})
 
