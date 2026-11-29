@@ -102,16 +102,9 @@ func Root(c *ui.Context) {
 		components.GlassSurface(c, barSpec, func(c *ui.Context) {
 			// 表面内部不画常驻描边/填充，只在悬停时给浅高亮，避免再出现一层框。
 			// Column 的子元素默认横向拉伸；AlignSelf(Start) 让按钮按内容宽度靠左。
-			menu := ui.ButtonBase(c).Label("主菜单").Tooltip("主菜单").
-				Padding(2).Radius(6).AlignSelf(ui.Start)
-			if menu.Hovered() {
-				menu.Background(t.SurfaceHover)
-			}
-			menu.Children(func() {
-				// SVG 原生尺寸是 24，按原尺寸显示更清晰。
-				ui.Image(c, menuIcon).Size(24, 24)
-			})
-			menu.PopoverMenuButton(func(m *ui.Menu) {
+			// SVG 原生尺寸是 24，按原尺寸显示更清晰。
+			menu := components.GlassIconButton(c, menuIcon, 24, "主菜单", "主菜单", ui.Start)
+			components.GlassMenuButton(c, menu, menuSpec, func(m *ui.Menu) {
 				if m.Item("刷新背景").Chosen() {
 					// 手动刷新：重新读取系统设置后请求一帧，不影响静息时的绘制成本。
 					wallpaper.Refresh()
@@ -120,11 +113,11 @@ func Root(c *ui.Context) {
 				if m.Item("退出 Gesktop").Chosen() {
 					mygo.App.Quit()
 				}
-			}, components.GlassMenuOptions(menuSpec, func(item ui.Element) {
+			}, func(item ui.Element) {
 				// 菜单文字从默认 400 提到 500：拉丁用 JetBrains Mono Medium，
 				// 中文回退到 Sarasa Mono SC SemiBold，整体略粗但不显笨重。
 				item.FontWeight(500)
-			}))
+			})
 		}).FillWidth().Height(32).Radius(0, 0, barRadius, barRadius).Padding(0, 8).
 			Justify(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border)
 	})

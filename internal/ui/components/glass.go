@@ -248,9 +248,9 @@ func GlassOverlayButton(c *ui.Context, spec Spec, label string, onClick func()) 
 	return b
 }
 
-// GlassMenuOptions 让自绘弹出菜单的面板使用玻璃材质。菜单项保持主题默认高亮，
-// 不在玻璃上再叠第二层玻璃；玻璃材质自带描边，所以去掉主题边框避免双重描边。
-// style 非空时在主题画完菜单行后调用，可调整字重等文字样式，不影响原有高亮。
+// GlassMenuOptions 让自绘弹出菜单的面板使用玻璃材质，不在玻璃上再叠第二层玻璃；
+// 玻璃材质自带描边，所以去掉主题边框避免双重描边。
+// style 非空时在主题画完菜单行后调用，可覆盖背景、文字色或调整字重。
 func GlassMenuOptions(spec Spec, style ...func(ui.Element)) ui.PopoverMenuButtonOptions {
 	s := spec.normalized()
 	opts := ui.PopoverMenuButtonOptions{
