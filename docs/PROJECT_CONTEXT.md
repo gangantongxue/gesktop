@@ -83,9 +83,18 @@ internal/taskbar         任务栏快照、隐藏、恢复、guard 和 controlle
 internal/desktop         主窗口配置
 internal/ui              Native UI 根视图与顶部状态栏
 internal/ui/assets       状态栏菜单图标 SVG 资源（黑/白两版）
+resources/icon.png       应用图标，由 menu-black.svg 栅格化得到
+mygo.json                MyGo 构建配置（入口、应用名、图标）
 docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 ```
+
+## 构建与启动
+
+- 用 `go tool mygo build -skip-installer -o bin/debug` 构建；mygo CLI 由 `go.mod` 的 tool 指令固定版本。
+- 该命令按 GUI 子系统链接 Windows 可执行文件，启动 exe 不会带出命令行窗口；不要用普通 `go build` 覆盖 `bin/debug/gesktop.exe`。
+- 应用图标来自 `resources/icon.png`，图形与状态栏左上角的 `menu-black.svg` 相同。
+- 产物写入 `bin/debug/windows-amd64/`；当前调试入口是复制到 `bin/debug/gesktop.exe` 的那份，文件名保持不变以匹配 NVIDIA profile。
 
 ## 生命周期契约
 

@@ -1,0 +1,5 @@
+{
+  "name": "gesktop",
+  "main": "./cmd/gesktop",
+  "icon": "resources/icon.png"
+}
