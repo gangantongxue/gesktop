@@ -1,10 +1,36 @@
+# 如需使用 allow list 模板替代 deny list，参考：
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+
 # 本地构建产物
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# 测试二进制、覆盖率输出与临时结果
 *.test
 *.out
-
-# 测试临时输出
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
 test-*.txt
+
+# Go 依赖目录（如需纳入版本管理，取消下面的注释）
+# vendor/
+
+# Go 工作区文件
+go.work
+go.work.sum
+
+# 环境变量文件
+.env
+
+# 编辑器/IDE（按需取消注释）
+# .idea/
+# .vscode/
 
 # 系统文件
 Thumbs.db
