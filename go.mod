@@ -22,3 +22,7 @@ require (
 )
 
 tool github.com/egoist/mygo/cmd/mygo
+
+// 临时使用本地 fork，直到 upstream 支持 DisableFocus：
+// https://github.com/egoist/mygo/issues/2556
+replace github.com/egoist/mygo => ./third_party/mygo
