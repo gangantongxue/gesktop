@@ -5,43 +5,115 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 
 	"gesktop/internal/desktop"
+	"gesktop/internal/logging"
 	"gesktop/internal/taskbar"
 	desktopui "gesktop/internal/ui"
 	"gesktop/internal/wallpaper"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 const guardFlag = "--taskbar-guard"
 
 func main() {
+	closeLog, err := logging.Setup()
+	defer closeLog()
+	if err != nil {
+		slog.Warn("set up file logging", "err", err)
+	}
+	slog.Info("gesktop starting", "pid", os.Getpid(), "args", os.Args)
+
 	if len(os.Args) > 1 && os.Args[1] == guardFlag {
 		if err := taskbar.RunGuard(os.Args[2:]); err != nil {
+			slog.Error("taskbar guard", "err", err)
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
-	runApp()
+
+	args := os.Args[1:]
+	if slices.Contains(args, "--restore") {
+		if err := runRestore(); err != nil {
+			slog.Error("restore taskbar state", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	safeMode := slices.Contains(args, "--safe-mode")
+	if !acquireSingleInstance() {
+		slog.Warn("another Gesktop instance is already running")
+		notifyAlreadyRunning()
+		return
+	}
+	runApp(safeMode)
 }
 
-func runApp() {
-	var (
-		controller *taskbar.Controller
-		quitting   atomic.Bool
-	)
+func stateFilePath() (string, error) {
+	dataDir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		return "", fmt.Errorf("resolve user data directory: %w", err)
+	}
+	return filepath.Join(dataDir, "taskbar-guard.json"), nil
+}
 
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting.Store(true) })
-	mygo.App.OnQuitCanceled(func() { quitting.Store(false) })
+// runRestore 是 --restore 入口：不创建任何窗口，只恢复状态文件。
+func runRestore() error {
+	path, err := stateFilePath()
+	if err != nil {
+		return err
+	}
+	slog.Info("restore taskbar state from file", "path", path)
+	return taskbar.RestoreStateFile(path, true)
+}
+
+func runApp(safeMode bool) {
+	var (
+		controller      *taskbar.Controller
+		appBar          *desktop.BarAppBar
+		policy          *desktop.PolicyEngine
+		menu            *desktop.BarMenu
+		bar             *mygo.Window
+		wallpaperWindow *mygo.Window
+		quitting        atomic.Bool
+	)
+	barView := &desktopui.BarView{}
+
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		quitting.Store(true)
+		if policy != nil {
+			policy.Stop()
+		}
+		if menu != nil {
+			menu.Close()
+		}
+		// AppBar 必须在窗口销毁前注销，否则 Explorer 可能残留顶部工作区预留。
+		if appBar != nil {
+			appBar.Stop()
+		}
+	})
+	mygo.App.OnQuitCanceled(func() {
+		quitting.Store(false)
+		slog.Warn("quit canceled after top bar policy stopped")
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if controller != nil {
+			if err := controller.Restore(); err != nil {
+				slog.Error("restore taskbar on quit", "err", err)
+			}
+		}
+	})
 	mygo.App.OnQuit(func() {
 		if controller == nil {
 			return
 		}
 		if err := controller.Restore(); err != nil {
-			slog.Error("restore taskbar on quit", "err", err)
+			slog.Error("restore taskbar after run", "err", err)
 		}
 	})
 
@@ -52,32 +124,129 @@ func runApp() {
 			mygo.App.Quit()
 			return
 		}
-
 		stateFile := filepath.Join(dataDir, "taskbar-guard.json")
-		guard, err := taskbar.StartController(stateFile, func(err error) {
-			slog.Error("taskbar guard lost", "err", err)
-			if !quitting.Load() {
-				mygo.App.Quit()
-			}
-		})
+		policyFile := filepath.Join(dataDir, "fullscreen-policy.json")
+
+		mon, err := desktop.PrimaryMonitor()
 		if err != nil {
-			slog.Error("start taskbar guard", "err", err)
+			slog.Error("resolve primary monitor", "err", err)
 			mygo.App.Quit()
 			return
 		}
-		controller = guard
+		barView.ScreenW = mon.ScreenWidthDIP()
+		barView.ScreenH = mon.ScreenHeightDIP()
+		mygoDisplay := mygo.Screen.PrimaryDisplay()
+		slog.Info("primary monitor",
+			"device", mon.Device,
+			"rect", mon.Monitor,
+			"work", mon.Work,
+			"dpi", mon.DPI,
+			"mygoBounds", mygoDisplay.Bounds,
+			"mygoWork", mygoDisplay.WorkArea,
+			"mygoScale", mygoDisplay.ScaleFactor,
+		)
+
+		if !safeMode {
+			controller, err = taskbar.StartController(stateFile, func(err error) {
+				slog.Error("taskbar guard lost", "err", err)
+				if !quitting.Load() {
+					mygo.App.Quit()
+				}
+			})
+			if err != nil {
+				slog.Error("start taskbar guard", "err", err)
+				mygo.App.Quit()
+				return
+			}
+			slog.Info("taskbar guard ready", "stateFile", stateFile)
+		}
 
 		// 启动时同步读取一次系统背景；之后只由主菜单的「刷新背景」触发。
-		wallpaper.Refresh()
-		desktop.NewWindow(desktopui.Root)
+		if err := wallpaper.Refresh(); err != nil {
+			slog.Warn("refresh wallpaper at startup", "err", err)
+		}
+		wallpaperWindow = desktop.NewWallpaperWindow(ui.View(desktopui.WallpaperRoot))
+
+		menuActions := desktopui.MenuActions{
+			RefreshWallpaper: func() {
+				if err := wallpaper.Refresh(); err != nil {
+					slog.Warn("refresh wallpaper", "err", err)
+				}
+				if wallpaperWindow != nil {
+					wallpaperWindow.Invalidate()
+				}
+				if bar != nil {
+					bar.Invalidate()
+				}
+			},
+			Quit: func() { mygo.App.Quit() },
+		}
+
+		bar = desktop.NewBarWindow(ui.View(barView.Render), mon)
+		menu = desktop.NewBarMenu(bar, menuActions, barView.ScreenW, barView.ScreenH)
+		barView.OnMenu = func(anchor ui.Rect) {
+			if menu != nil {
+				menu.Toggle(anchor)
+			}
+		}
+
+		if safeMode {
+			desktop.PlaceBarTop(bar, mon)
+			bar.ShowInactive()
+			slog.Info("safe mode: taskbar unchanged, AppBar not registered")
+			return
+		}
+
+		appBar = desktop.NewBarAppBar(bar, desktop.AppBarCallbacks{
+			OnHide: func() {
+				if menu != nil {
+					menu.Close()
+				}
+			},
+			OnScreenChanged: func(m desktop.Monitor) {
+				barView.ScreenW = m.ScreenWidthDIP()
+				barView.ScreenH = m.ScreenHeightDIP()
+				if menu != nil {
+					menu.SetScreenSize(barView.ScreenW, barView.ScreenH)
+				}
+				bar.Invalidate()
+			},
+			OnShown: func(rc desktop.Rect) {
+				if err := taskbar.ApplyTopBarWorkAreaIfSPI(stateFile, rc.Bottom); err != nil {
+					slog.Warn("apply SPI top bar work area", "err", err)
+				}
+			},
+			OnFullscreen: func() {
+				if policy != nil {
+					policy.Trigger()
+				}
+			},
+			OnHotkey: func() {
+				if policy != nil {
+					policy.ToggleManual()
+				}
+			},
+		})
+		if err := appBar.Start(); err != nil {
+			slog.Error("start top bar AppBar", "err", err)
+			mygo.App.Quit()
+			return
+		}
+		policy, err = desktop.StartPolicyEngine(desktop.PolicyOptions{
+			Bar:        appBar,
+			ConfigPath: policyFile,
+			OnBarHidden: func() {
+				if err := taskbar.ApplyFullWorkAreaIfSPI(stateFile); err != nil {
+					slog.Warn("apply SPI full work area", "err", err)
+				}
+			},
+		})
+		if err != nil {
+			slog.Error("start fullscreen policy", "err", err)
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {
 		slog.Error("run gesktop", "err", err)
-	}
-	if controller != nil {
-		if err := controller.Restore(); err != nil {
-			slog.Error("restore taskbar after run", "err", err)
-		}
 	}
 }

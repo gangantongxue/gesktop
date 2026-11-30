@@ -3,13 +3,21 @@ package taskbar
 import (
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 )
 
 const guardReady = "READY"
 
-const guardRecheckInterval = 500 * time.Millisecond
+// 事件驱动是主路径；watchdog 只做兜底，2s 轮询仅在事件机制不可用时启用。
+const (
+	guardWatchdogInterval = 60 * time.Second
+	guardFallbackInterval = 2 * time.Second
+	// guardStartupSettle 在 READY 后再隐藏一次：AppBar 注册和 auto-hide
+	// 动画可能让 Explorer 在启动阶段重新显示任务栏的 2px 触发边。
+	guardStartupSettle = 2 * time.Second
+)
 
 // RunGuard 是同一可执行文件内的 guard 模式入口。
 func RunGuard(args []string) (err error) {
@@ -43,9 +51,11 @@ func RunGuard(args []string) (err error) {
 		return fmt.Errorf("write taskbar state: %w", err)
 	}
 
-	hidden := false
+	// 从调用 Hide 开始就可能已经改了 auto-hide 或隐藏了任务栏；
+	// 即使 Hide 返回错误，也必须由 defer 恢复，不能只看它是否成功。
+	applied := false
 	defer func() {
-		if !hidden {
+		if !applied {
 			return
 		}
 		if restoreErr := manager.Restore(snapshot); restoreErr != nil && err == nil {
@@ -56,11 +66,11 @@ func RunGuard(args []string) (err error) {
 		}
 	}()
 
+	applied = true
 	changed, err := manager.Hide(&snapshot)
 	if err != nil {
 		return fmt.Errorf("hide taskbar: %w", err)
 	}
-	hidden = true
 	if changed {
 		if err := WriteState(*stateFile, snapshot); err != nil {
 			return fmt.Errorf("update taskbar state: %w", err)
@@ -70,9 +80,42 @@ func RunGuard(args []string) (err error) {
 		return fmt.Errorf("signal guard readiness: %w", err)
 	}
 
+	events := newTaskbarEvents()
+	useFallback := false
+	if err := events.Start(); err != nil {
+		slog.Warn("taskbar guard: event hooks unavailable, fallback to 2s polling", "err", err)
+		useFallback = true
+	} else {
+		defer events.Close()
+	}
+
+	recheck := func() error {
+		changed, err := manager.Hide(&snapshot)
+		if err != nil {
+			return fmt.Errorf("reapply taskbar hide: %w", err)
+		}
+		if changed {
+			if err := WriteState(*stateFile, snapshot); err != nil {
+				return fmt.Errorf("update taskbar state: %w", err)
+			}
+		}
+		return nil
+	}
+
 	done := waitForProcessExit(*parentPID)
-	ticker := time.NewTicker(guardRecheckInterval)
-	defer ticker.Stop()
+	watchdog := time.NewTicker(guardWatchdogInterval)
+	defer watchdog.Stop()
+	startup := time.NewTimer(guardStartupSettle)
+	defer startup.Stop()
+
+	var fallback *time.Ticker
+	var fallbackC <-chan time.Time
+	if useFallback {
+		fallback = time.NewTicker(guardFallbackInterval)
+		defer fallback.Stop()
+		fallbackC = fallback.C
+	}
+	signals := events.Signals()
 
 	for {
 		select {
@@ -80,20 +123,26 @@ func RunGuard(args []string) (err error) {
 			if err := manager.Restore(snapshot); err != nil {
 				return fmt.Errorf("restore taskbar: %w", err)
 			}
+			applied = false
 			if err := RemoveState(*stateFile); err != nil {
 				return fmt.Errorf("remove taskbar state: %w", err)
 			}
-			hidden = false
 			return nil
-		case <-ticker.C:
-			changed, err := manager.Hide(&snapshot)
-			if err != nil {
-				return fmt.Errorf("reapply taskbar hide: %w", err)
+		case <-signals:
+			if err := recheck(); err != nil {
+				return err
 			}
-			if changed {
-				if err := WriteState(*stateFile, snapshot); err != nil {
-					return fmt.Errorf("update taskbar state: %w", err)
-				}
+		case <-startup.C:
+			if err := recheck(); err != nil {
+				return err
+			}
+		case <-watchdog.C:
+			if err := recheck(); err != nil {
+				return err
+			}
+		case <-fallbackC:
+			if err := recheck(); err != nil {
+				return err
 			}
 		}
 	}

@@ -1,0 +1,138 @@
+//go:build windows
+
+package desktop
+
+import (
+	"fmt"
+	"image"
+	"runtime"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/egoist/mygo/ui"
+)
+
+var (
+	gdi32Capture        = windows.NewLazySystemDLL("gdi32.dll")
+	procGetDC           = user32Desktop.NewProc("GetDC")
+	procReleaseDC       = user32Desktop.NewProc("ReleaseDC")
+	procCreateCompatDC  = gdi32Capture.NewProc("CreateCompatibleDC")
+	procCreateCompatBmp = gdi32Capture.NewProc("CreateCompatibleBitmap")
+	procSelectObject    = gdi32Capture.NewProc("SelectObject")
+	procBitBlt          = gdi32Capture.NewProc("BitBlt")
+	procGetDIBits       = gdi32Capture.NewProc("GetDIBits")
+	procDeleteObject    = gdi32Capture.NewProc("DeleteObject")
+	procDeleteDC        = gdi32Capture.NewProc("DeleteDC")
+)
+
+const (
+	srcCopy    = 0x00CC0020
+	captureBLT = 0x40000000
+	biRGB      = 0
+)
+
+type bitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+type bitmapInfo struct {
+	Header bitmapInfoHeader
+	Colors [1]uint32
+}
+
+// captureWindowBackdrop 在 flyout 显示前截取它所在屏幕区域。
+// 这样独立 flyout 的玻璃能看到实际被压在下面的应用，而不是固定壁纸。
+func captureWindowBackdrop(hwnd uintptr) (*ui.Bitmap, error) {
+	if hwnd == 0 {
+		return nil, fmt.Errorf("missing flyout window")
+	}
+	r := windowRect(hwnd)
+	width, height := int(r.Right-r.Left), int(r.Bottom-r.Top)
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid flyout rect %dx%d", width, height)
+	}
+
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return nil, fmt.Errorf("GetDC failed")
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	memDC, _, _ := procCreateCompatDC.Call(screenDC)
+	if memDC == 0 {
+		return nil, fmt.Errorf("CreateCompatibleDC failed")
+	}
+	defer procDeleteDC.Call(memDC)
+
+	bitmap, _, _ := procCreateCompatBmp.Call(screenDC, uintptr(width), uintptr(height))
+	if bitmap == 0 {
+		return nil, fmt.Errorf("CreateCompatibleBitmap failed")
+	}
+	defer procDeleteObject.Call(bitmap)
+
+	old, _, _ := procSelectObject.Call(memDC, bitmap)
+	if old == 0 {
+		return nil, fmt.Errorf("SelectObject failed")
+	}
+	defer procSelectObject.Call(memDC, old)
+
+	ret, _, callErr := procBitBlt.Call(
+		memDC, 0, 0, uintptr(width), uintptr(height),
+		screenDC, uintptr(r.Left), uintptr(r.Top),
+		srcCopy|captureBLT,
+	)
+	if ret == 0 {
+		return nil, fmt.Errorf("BitBlt: %w", callErr)
+	}
+
+	info := bitmapInfo{}
+	info.Header.Size = uint32(unsafe.Sizeof(info.Header))
+	info.Header.Width = int32(width)
+	info.Header.Height = int32(height)
+	info.Header.Planes = 1
+	info.Header.BitCount = 32
+	info.Header.Compression = biRGB
+
+	bits := make([]byte, width*height*4)
+	lines, _, callErr := procGetDIBits.Call(
+		memDC,
+		bitmap,
+		0,
+		uintptr(height),
+		uintptr(unsafe.Pointer(&bits[0])),
+		uintptr(unsafe.Pointer(&info)),
+		0,
+	)
+	runtime.KeepAlive(bits)
+	if lines == 0 {
+		return nil, fmt.Errorf("GetDIBits: %w", callErr)
+	}
+
+	// GetDIBits 使用 bottom-up BGRA；转换成 top-down RGBA 供 ui.Bitmap 使用。
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	rowBytes := width * 4
+	for y := range height {
+		src := (height - 1 - y) * rowBytes
+		dst := y * img.Stride
+		for x := range width {
+			si := src + x*4
+			di := dst + x*4
+			img.Pix[di+0] = bits[si+2]
+			img.Pix[di+1] = bits[si+1]
+			img.Pix[di+2] = bits[si+0]
+			img.Pix[di+3] = 255
+		}
+	}
+	return ui.NewBitmap(img), nil
+}

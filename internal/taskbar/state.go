@@ -4,14 +4,66 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-const stateVersion = 1
+const (
+	stateVersion = 2
+
+	// modeAutoHide 是主路径：由 Explorer 维护 auto-hide 工作区。
+	modeAutoHide = "autohide"
+	// modeSPI 是 auto-hide 在系统上不可用时的兜底：由程序直接写主屏工作区。
+	modeSPI = "spi"
+	// modeLegacy 用于兼容第一阶段只记录任务栏可见性的状态文件。
+	modeLegacy = "legacy"
+)
 
 var errStateNotFound = errors.New("taskbar state file not found")
+
+// Rect 使用 Win32 RECT 的字段顺序，便于状态文件与 Win32 之间直接对照。
+type Rect struct {
+	Left   int32 `json:"left"`
+	Top    int32 `json:"top"`
+	Right  int32 `json:"right"`
+	Bottom int32 `json:"bottom"`
+}
+
+// Width 返回矩形宽度。
+func (r Rect) Width() int32 { return r.Right - r.Left }
+
+// Height 返回矩形高度。
+func (r Rect) Height() int32 { return r.Bottom - r.Top }
+
+// String 便于日志直接打印矩形。
+func (r Rect) String() string {
+	return fmt.Sprintf("[%d,%d,%d,%d](%dx%d)", r.Left, r.Top, r.Right, r.Bottom, r.Width(), r.Height())
+}
+
+// MonitorWorkArea 是单个显示器在启动前的工作区与 DPI 快照。
+type MonitorWorkArea struct {
+	Device  string `json:"device"`
+	Primary bool   `json:"primary,omitempty"`
+	Work    Rect   `json:"rcWork"`
+	Monitor Rect   `json:"rcMonitor"`
+	DPI     uint32 `json:"dpi"`
+}
+
+// RegistryDWORD 记录一个可选的 HKCU DWORD 原值。
+// Exists 为 false 表示原值不存在，退出时应删除而不是写回默认值。
+type RegistryDWORD struct {
+	Exists bool   `json:"exists"`
+	Value  uint32 `json:"value"`
+}
+
+// SnapUISettings 是 Windows 原生 Snap Layouts 相关设置的原值。
+// nil 表示这次运行没有管理 Snap UI（兼容旧状态文件）。
+type SnapUISettings struct {
+	EnableSnapBar          RegistryDWORD `json:"enableSnapBar"`
+	EnableSnapAssistFlyout RegistryDWORD `json:"enableSnapAssistFlyout"`
+}
 
 // WindowState 保存一个任务栏窗口在启动前的可见状态。
 // 恢复时只恢复原本可见的窗口，避免把用户原本隐藏的任务栏强行显示出来。
@@ -20,8 +72,28 @@ type WindowState struct {
 	Visible bool   `json:"visible"`
 }
 
+// TaskbarState 是主任务栏与副任务栏窗口快照。
+type TaskbarState struct {
+	Primary   WindowState   `json:"primary"`
+	Secondary []WindowState `json:"secondary,omitempty"`
+}
+
 // Snapshot 是任务栏隐藏前的完整状态快照。
+// Version 1 只保存任务栏句柄；Version 2 增加了 auto-hide、工作区和恢复模式。
 type Snapshot struct {
+	Version       int               `json:"version"`
+	OwnerPID      int               `json:"ownerPid"`
+	Mode          string            `json:"mode"`
+	AutoHideState uint32            `json:"autoHideState"`
+	Taskbar       TaskbarState      `json:"taskbar"`
+	WorkAreas     []MonitorWorkArea `json:"workAreas,omitempty"`
+	// SnapUI 为 nil 时表示旧状态文件没有管理过 Windows Snap UI。
+	SnapUI    *SnapUISettings `json:"snapUI,omitempty"`
+	CreatedAt time.Time       `json:"createdAt"`
+}
+
+// snapshotV1 是第一阶段的旧格式，只用于读取和迁移。
+type snapshotV1 struct {
 	Version   int           `json:"version"`
 	OwnerPID  int           `json:"ownerPid"`
 	Primary   WindowState   `json:"primary"`
@@ -35,6 +107,11 @@ func (s Snapshot) validate() error {
 	}
 	if s.OwnerPID <= 0 {
 		return errors.New("invalid owner pid in taskbar state")
+	}
+	switch s.Mode {
+	case modeAutoHide, modeSPI, modeLegacy:
+	default:
+		return fmt.Errorf("unsupported taskbar state mode %q", s.Mode)
 	}
 	return nil
 }
@@ -65,7 +142,7 @@ func WriteState(path string, s Snapshot) error {
 	return nil
 }
 
-// ReadState 读取并校验状态文件。
+// ReadState 读取并校验状态文件，同时兼容第一阶段的 v1 格式。
 func ReadState(path string) (Snapshot, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -74,14 +151,42 @@ func ReadState(path string) (Snapshot, error) {
 		}
 		return Snapshot{}, fmt.Errorf("read taskbar state: %w", err)
 	}
-	var s Snapshot
-	if err := json.Unmarshal(data, &s); err != nil {
+	var header struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
 		return Snapshot{}, fmt.Errorf("parse taskbar state: %w", err)
 	}
-	if err := s.validate(); err != nil {
-		return Snapshot{}, err
+	switch header.Version {
+	case stateVersion:
+		var s Snapshot
+		if err := json.Unmarshal(data, &s); err != nil {
+			return Snapshot{}, fmt.Errorf("parse taskbar state: %w", err)
+		}
+		if err := s.validate(); err != nil {
+			return Snapshot{}, err
+		}
+		return s, nil
+	case 1:
+		var old snapshotV1
+		if err := json.Unmarshal(data, &old); err != nil {
+			return Snapshot{}, fmt.Errorf("parse v1 taskbar state: %w", err)
+		}
+		// v1 没有修改 auto-hide 和工作区，只能恢复任务栏可见性。
+		s := Snapshot{
+			Version:   stateVersion,
+			OwnerPID:  old.OwnerPID,
+			Mode:      modeLegacy,
+			Taskbar:   TaskbarState{Primary: old.Primary, Secondary: old.Secondary},
+			CreatedAt: old.CreatedAt,
+		}
+		if err := s.validate(); err != nil {
+			return Snapshot{}, fmt.Errorf("validate v1 taskbar state: %w", err)
+		}
+		return s, nil
+	default:
+		return Snapshot{}, fmt.Errorf("unsupported taskbar state version %d", header.Version)
 	}
-	return s, nil
 }
 
 // RemoveState 删除状态文件；文件不存在视为已恢复。
@@ -100,7 +205,7 @@ func RecoverStaleState(path string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return recoverCorruptState(path, err)
 	}
 	if isProcessAlive(s.OwnerPID) {
 		return nil
@@ -109,4 +214,81 @@ func RecoverStaleState(path string) error {
 		return fmt.Errorf("restore stale taskbar state: %w", err)
 	}
 	return RemoveState(path)
+}
+
+// ApplyFullWorkAreaIfSPI 在状态文件记录 mode=spi 时把主屏工作区设为整屏。
+// 顶栏因游戏/视频全屏而注销 AppBar 后调用，保证 fallback 模式下屏幕底部和顶部都不留空。
+// auto-hide 模式不需要，Explorer 会自动重算。
+func ApplyFullWorkAreaIfSPI(path string) error {
+	s, err := ReadState(path)
+	if errors.Is(err, errStateNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if s.Mode != modeSPI {
+		return nil
+	}
+	return applyFullPrimaryWorkArea()
+}
+
+// ApplyTopBarWorkAreaIfSPI 在 mode=spi 时把主屏工作区顶部设到 topPx（顶栏底边），
+// 让 fallback 模式也能为顶栏预留空间。auto-hide 模式不需要，AppBar 会让 Explorer 重算。
+func ApplyTopBarWorkAreaIfSPI(path string, topPx int32) error {
+	s, err := ReadState(path)
+	if errors.Is(err, errStateNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if s.Mode != modeSPI {
+		return nil
+	}
+	return applyTopPrimaryWorkArea(topPx)
+}
+
+// RestoreStateFile 用于 --restore：无论 owner 是否仍在运行都执行恢复。
+// 用于用户手动救援，调用前应确认主实例已经退出，否则 guard 可能再次隐藏任务栏。
+func RestoreStateFile(path string, force bool) error {
+	s, err := ReadState(path)
+	if errors.Is(err, errStateNotFound) {
+		slog.Info("taskbar restore: no state file", "path", path)
+		return nil
+	}
+	if err != nil {
+		return recoverCorruptState(path, err)
+	}
+	if !force && isProcessAlive(s.OwnerPID) {
+		slog.Warn("taskbar restore: owner is still running", "pid", s.OwnerPID)
+		return nil
+	}
+	if force && isProcessAlive(s.OwnerPID) {
+		slog.Warn("taskbar restore: restoring while owner is still running; close Gesktop afterwards", "pid", s.OwnerPID)
+	}
+	if err := NewManager().Restore(s); err != nil {
+		return fmt.Errorf("restore taskbar state: %w", err)
+	}
+	if err := RemoveState(path); err != nil {
+		return err
+	}
+	slog.Info("taskbar restore: restored", "path", path, "mode", s.Mode)
+	return nil
+}
+
+// recoverCorruptState 在状态文件损坏时做最小安全恢复：显示任务栏并恢复主屏工作区。
+// 原始错误会返回给调用方，让程序在保存现场后退出，而不是带着未知状态继续运行。
+func recoverCorruptState(path string, cause error) error {
+	slog.Error("taskbar state is corrupt; running fail-safe restore", "path", path, "err", cause)
+	restoreErr := NewManager().FailSafe()
+	removeErr := RemoveState(path)
+	err := fmt.Errorf("taskbar state is corrupt: %w", cause)
+	if restoreErr != nil {
+		err = errors.Join(err, fmt.Errorf("fail-safe restore: %w", restoreErr))
+	}
+	if removeErr != nil {
+		err = errors.Join(err, removeErr)
+	}
+	return err
 }

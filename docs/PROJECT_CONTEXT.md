@@ -5,14 +5,15 @@
 
 ## 项目目标
 
-Gesktop 要以全屏 app 的形式实现一个自定义桌面系统：
+Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
 
 - 使用 Go 和 `github.com/egoist/mygo`；
 - 使用 MyGo Native UI；
 - 不使用 WebView；
 - 资源占用尽可能低；
-- 窗口无边框、无系统标题栏、无右上角最小化/最大化/关闭按钮；
-- 主桌面不置顶，其他应用和游戏可以正常覆盖它；
+- 壁纸窗口全屏、无边框、无系统标题栏，沉在普通窗口之下；
+- 顶栏是独立的 32 DIP 窗口，普通/最大化窗口下始终可见；
+- 视频全屏尽量保留顶栏；游戏全屏隐藏顶栏并让出整个显示器；
 - Windows 任务栏在 Gesktop 运行期间隐藏，退出后恢复原状。
 
 ## 技术边界
@@ -26,45 +27,74 @@ Gesktop 要以全屏 app 的形式实现一个自定义桌面系统：
 
 ## 已确认的全局架构决策
 
+### 窗口分层
+
+- **壁纸窗口**：`WallpaperRoot`，全屏、无边框、`DisableFocus`、不置顶；
+  - 先隐藏创建，添加 `WS_EX_TOOLWINDOW` 后显示，避免出现在 Alt+Tab；
+  - 使用 `WM_WINDOWPOSCHANGED` 子类化持续沉到普通窗口之下；
+- **顶栏窗口**：`BarRoot`，32 DIP、`Panel + DisableFocus + AlwaysOnTop`；
+  - 注册为 `ABE_TOP` AppBar，为 Explorer 预留顶部 32px；
+  - 只绘制壁纸顶部裁剪和液态玻璃，不承载完整桌面内容；
+- **菜单 flyout**：独立 `mygo.NewFlyout`，`Focusable: true`；
+  - 不再使用顶栏窗口内的 `PopoverMenuButton`；
+  - 固定在顶栏按钮下方展开，支持键盘、Esc 和点击外部关闭；
+  - 打开前截取 flyout 屏幕区域，玻璃直接采样实际被压在下面的应用；截取失败时才回退到壁纸裁剪；
+  - 菜单高度由菜单项数量和固定内边距计算，不保留多余空白；
+  - 菜单打开期间以 20ms 短轮询检测菜单外鼠标按下，点击任何菜单外位置都会关闭，不依赖焦点变化；
+  - flyout 关闭系统阴影和 DWM 边框，只保留 Genie 玻璃自身的 rim；否则动画时窗口矩形会留下灰色轮廓；
+  - 菜单项关闭和 Esc 会先播放 Genie 吸入动画，动画结束后才销毁 flyout 窗口。
+
 ### 任务栏策略
 
-当前阶段采用**可逆隐藏**，不是 Shell Launcher，也不是 Assigned Access：
+采用**可逆隐藏**，不是 Shell Launcher，也不是 Assigned Access：
 
 - 保留 Explorer；
 - 不修改注册表任务栏设置；
 - 不重启或杀死 explorer.exe；
 - 不替换系统 Shell；
-- 只通过 Win32 窗口显隐临时隐藏任务栏；
-- 退出时恢复到启动前状态。
-
-启动前可见的任务栏退出后恢复可见；启动前隐藏的任务栏退出后保持隐藏。
+- `ABM_SETSTATE(ABS_AUTOHIDE)` + `ShowWindow(SW_HIDE)`；
+- 退出时恢复启动前的 `ABM_GETSTATE`、任务栏可见性和工作区；
+- auto-hide 不可用时回退 `mode=spi`，由程序写主屏工作区；
+- 接受“auto-hide 可能残留”的最坏情况，提供 `--restore` 手动救援。
 
 ### Guard 进程
 
 任务栏隐藏由独立 guard 保证可恢复：
 
 - 同一可执行文件通过 `--taskbar-guard` 进入 guard 模式；
-- guard 快照任务栏状态、隐藏任务栏、等待主进程退出；
-- 主进程异常退出时由 guard 恢复任务栏；
+- guard 快照任务栏窗口、auto-hide、所有显示器工作区和 DPI；
+- 状态文件为 `taskbar-guard.json`，版本 2，兼容读取版本 1；
+- guard 同时快照并关闭 Windows 原生 Snap Layouts 顶部拖拽布局条和最大化按钮布局浮层（`EnableSnapBar`、`EnableSnapAssistFlyout`），退出恢复原值；
+- 主路径使用 `TaskbarCreated` + `SetWinEventHook` + 60s watchdog；
+- 2s 轮询只在事件机制不可用时降级；
+- 主进程异常退出时由 guard 恢复；
 - guard 不可用时主进程不允许继续隐藏任务栏；
-- 状态文件写入用户数据目录，文件名 `taskbar-guard.json`。
+- 状态文件损坏时执行 fail-safe：显示任务栏、恢复主屏工作区并退出。
+
+### 全屏策略
+
+- `Normal`：顶栏显示，AppBar 注册，topmost；
+- `MediaFullscreen`：默认保留顶栏；可配置 `mediaTopBar=autoHide`；
+- `GameFullscreen`：关闭 flyout、隐藏顶栏、取消 topmost、`ABM_REMOVE`；
+- 判定使用前台窗口、显示器覆盖、`SHQueryUserNotificationState`、进程名单和窗口样式；
+- 事件驱动 + 300ms 防抖；进入游戏 150ms 执行，退出游戏 500ms 恢复；
+- 2s 兜底 timer 只在候选全屏存在或事件 hook 不可用时启用；
+- 配置位于用户数据目录 `fullscreen-policy.json`；
+- `Ctrl+Alt+B` 临时切换顶栏显示，作为误判逃生口。
 
 ### 主窗口策略
 
-- `Frameless: true`；
-- `FullScreen: true`；
-- `SkipTaskbar: true`；
-- `AutoHideMenuBar: true`；
-- `AlwaysOnTop: false`；
+- 壁纸窗口：`Frameless`、`FullScreen`、`Hidden`、`SkipTaskbar`、`DisableFocus`；
+- 顶栏窗口：`Panel`、`Hidden`、`DisableFocus`、`AlwaysOnTop`、32 DIP；
+- 顶栏窗口先用 `FullScreen` 创建再退出：Windows 会按创建时的 caption 样式缓存最小窗口高度（150% DPI 下为 56px），只靠 `SetWindowPos` 无法保持 32 DIP（48px）；
+- 顶栏窗口必须覆盖 MyGo Panel 默认的 DWM 圆角（`DWMWCP_DONOTROUND`），否则 DWM 会把四个角都裁圆；玻璃表面只负责下方两个圆角；
 - 不设置 `StateKey`；
-- 不使用透明窗口；
+- 不使用透明全屏窗口；
 - 不使用 `OnLeaveFullScreen` 强制抢回前台。
-
-“让出位置”表示应用和游戏可以覆盖 Gesktop，不表示恢复 Windows 默认桌面。
 
 ### NVIDIA overlay profile（当前手动阶段）
 
-当前阶段程序始终以全屏窗口运行；NVIDIA overlay 由本地手动写入的 per-app profile 关闭，不在程序启动阶段修改 NVIDIA 配置。
+当前阶段程序始终以桌面层窗口运行；NVIDIA overlay 由本地手动写入的 per-app profile 关闭，不在程序启动阶段修改 NVIDIA 配置。
 
 - profile 名：`Gesktop`；
 - 应用名：`gesktop.exe`；
@@ -78,73 +108,96 @@ Gesktop 要以全屏 app 的形式实现一个自定义桌面系统：
 ## 目录职责
 
 ```text
-cmd/gesktop              程序入口；同时承载 guard 模式
-internal/taskbar         任务栏快照、隐藏、恢复、guard 和 controller
-internal/desktop         主窗口配置
-internal/ui              Native UI 根视图与顶部状态栏
+cmd/gesktop              程序入口；单实例、启动/退出顺序、--restore、--safe-mode、guard 模式
+cmd/m0probe              Windows 原生行为探针（AppBar、工作区、全屏状态）
+cmd/m0probe-bar          MyGo 顶栏 + flyout 焦点探针
+internal/taskbar         任务栏快照、auto-hide、工作区 fallback、guard、状态文件和恢复
+internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、显示器/DPI
+internal/ui              WallpaperRoot / BarRoot / MenuRoot 和玻璃组件
 internal/ui/assets       状态栏菜单图标 SVG 资源（黑/白两版）
+internal/logging         主进程与 guard 共用的文件日志
+internal/wallpaper       系统壁纸读取、解码和绘制快照
 resources/icon.png       应用图标，由 menu-black.svg 栅格化得到
 mygo.json                MyGo 构建配置（入口、应用名、图标）
 docs/PROJECT_CONTEXT.md  本文件，项目全局信息
+docs/WINDOWS_DESKTOP_INTEGRATION.md  Windows 桌面集成设计与实现状态
 docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 ```
 
 ## 构建与启动
 
 - 用 `go tool mygo build -skip-installer -o bin/debug` 构建；mygo CLI 由 `go.mod` 的 tool 指令固定版本。
-- 该命令按 GUI 子系统链接 Windows 可执行文件，启动 exe 不会带出命令行窗口；不要用普通 `go build` 覆盖 `bin/debug/gesktop.exe`。
+- 该命令按 GUI 子系统链接 Windows 可执行文件，启动 exe 不会带出命令行窗口；不要用普通 `go build` 覆盖编译产物。
 - 应用图标来自 `resources/icon.png`，图形与状态栏左上角的 `menu-black.svg` 相同。
-- 产物写入 `bin/debug/windows-amd64/`；当前调试入口是复制到 `bin/debug/gesktop.exe` 的那份，文件名保持不变以匹配 NVIDIA profile。
+- 产物写入 `bin/debug/windows-amd64/gesktop.exe`，直接启动该文件测试，不复制到其他位置；文件名保持不变以匹配 NVIDIA profile。
+- 文件日志写入 `%APPDATA%\<应用名>\logs\gesktop.log`。
 
 ## 生命周期契约
 
-1. 主进程启动后创建 guard；
-2. guard 写状态文件、隐藏任务栏、输出 READY；
-3. 主进程收到 READY 后创建全屏窗口；
-4. 运行期间 guard 周期性检查新出现的任务栏窗口并隐藏；
-5. 主进程正常退出时只做窗口显示层的兜底恢复，不删除状态文件；
-6. guard 检测到主进程退出后再次恢复任务栏并删除状态文件；
-7. guard 异常退出时由主进程恢复窗口并清理状态文件；
-8. 下次启动发现上次残留状态且 owner 已不存在时先恢复再继续。
+1. 主进程获取 `Local\Gesktop` 单实例锁；
+2. 启动 guard 前先恢复上次异常退出遗留的状态；
+3. guard 写 v2 状态文件，应用 auto-hide，隐藏任务栏，输出 `READY`；
+4. 主进程创建壁纸窗口；
+5. 主进程创建顶栏窗口，注册 AppBar，验证工作区；
+6. 主进程启动全屏策略；
+7. 正常退出时依次停止策略、关闭 flyout、`ABM_REMOVE`、恢复任务栏和 auto-hide；
+8. guard 检测到主进程退出后再次恢复并删除状态文件；
+9. guard 异常退出时由主进程恢复并退出；
+10. 下次启动发现残留状态且 owner 已不存在时先恢复再继续；
+11. `--restore` 不创建 UI，只恢复状态文件，用于手动救援；
+12. `--safe-mode` 不隐藏任务栏、不注册 AppBar，只创建壁纸和 topmost 顶栏，用于排查问题。
 
-退出入口：顶部状态栏左侧图标的菜单 →「退出 Gesktop」，这是用户主动退出的唯一方式，不注册退出快捷键。
+退出入口：顶部状态栏菜单 →「退出 Gesktop」；不注册退出快捷键。
 
 ## 安全与可靠性边界
 
 可以保证：
 
-- 正常退出恢复；
+- 正常退出恢复任务栏可见性、auto-hide 和工作区；
+- 正常退出恢复 Windows Snap Layouts 的原始设置；
 - 主进程崩溃或被强杀后由 guard 恢复；
-- Explorer 重启后重新隐藏任务栏；
-- 不修改用户任务栏配置；
+- guard 崩溃后由主进程恢复并退出；
+- Explorer 重启后重新隐藏任务栏并重新注册 AppBar；
+- 不注入游戏、不 hook 游戏、不修改游戏窗口；
+- 不替换 Explorer Shell；
 - 启动前任务栏隐藏时退出后仍隐藏。
 
 不能保证：
 
-- guard 自身也被强杀且用户不再启动 Gesktop 时的立即恢复；
+- guard 和主进程同时被强杀且用户不再启动 Gesktop 时的立即恢复；
 - 蓝屏、断电等系统级异常；
 - 阻止 `Alt+Tab`、`Ctrl+Alt+Del`、锁屏、任务管理器；
 - 阻止独占全屏游戏临时接管显示；
+- `ABM_SETSTATE` 在个别 Windows 版本上被 Explorer 忽略时，底部工作区可能需要 `mode=spi` 兜底；
+- 非激活顶栏上的 focusable flyout 在所有系统策略下都能取得键盘；
+- auto-hide 残留时，用户需要在 Windows 设置中关闭，或运行 `gesktop.exe --restore`；
 - profile 未应用或驱动更新重置 profile 时，NVIDIA overlay 不再误判 Gesktop。
-
-如果需要上述绝对恢复，需要额外的系统服务或计划任务，当前阶段不做。
 
 ## 验证清单
 
 后续单独启动测试时必须覆盖：
 
 1. 启动前任务栏可见，启动后隐藏；
-2. 正常退出后任务栏恢复；
+2. 正常退出后任务栏可见性、auto-hide 和工作区恢复；
 3. 强杀主进程后任务栏恢复；
-4. Explorer 重启后任务栏重新隐藏；
-5. 退出后任务栏再次恢复；
-6. 多显示器主/副任务栏均隐藏和恢复；
+4. 强杀 guard 后主进程恢复并退出；
+5. 同时强杀主进程和 guard 后，下次启动或 `--restore` 恢复；
+6. Explorer 重启后任务栏重新隐藏、AppBar 重新注册；
 7. 启动前任务栏隐藏，退出后保持隐藏；
 8. guard 启动失败时不留下隐藏任务栏；
-9. 打开普通窗口应用时，未覆盖区域仍是 Gesktop；
-10. 全屏游戏退出后回到 Gesktop；
-11. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示；
-12. 驱动更新或 profile 被移除后，重新应用并确认全屏菜单不再触发提示。
+9. 普通窗口打开时顶栏可见，任务栏隐藏；
+10. 拖动窗口到屏幕顶部时不再出现 Windows 原生 Snap Layouts 布局条；
+11. 最大化窗口从 y=32 开始并铺到屏幕底部；
+12. Chrome F11、VLC/PotPlayer 全屏时顶栏尽量保留；
+13. 已知游戏无边框全屏时顶栏隐藏、AppBar 注销、工作区为整屏；
+14. 独占全屏游戏退出后顶栏和任务栏恢复；
+15. Alt+Tab 游戏与桌面之间切换不闪烁；
+16. 视频全屏时打开菜单，flyout 不被 32px 顶栏裁剪；
+17. 菜单键盘、Esc、IME 正常；点击顶栏空白处不抢前台；
+18. 双屏和多 DPI 下主屏工作区、副屏任务栏隐藏和恢复正确；
+19. 空闲 8 小时 CPU 接近 0，guard 60s watchdog 正常；
+20. 状态文件损坏时 fail-safe 显示任务栏并退出；
+21. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示。
 
 ## 文档维护规则
 

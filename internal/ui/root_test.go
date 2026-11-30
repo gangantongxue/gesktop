@@ -1,23 +1,80 @@
 package desktopui
 
 import (
-	"slices"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
 
-// TestWallpaperBehindStatusBar 保证背景层不会盖住顶部状态栏，
-// 否则主菜单及其中的退出入口将无法点击。状态栏改为玻璃后会采样壁纸颜色，
-// 因此改为验证可交互性，不再依赖固定像素颜色。
-func TestWallpaperBehindStatusBar(t *testing.T) {
-	tt := ui.NewTester(Root, 240, 120)
-	if err := tt.Click("主菜单"); err != nil {
-		t.Fatalf("主菜单不可点击，可能被背景遮挡: %v", err)
+// TestBarMenuButton 保证顶栏菜单按钮可点击，并能把按钮位置交给 flyout 控制器。
+func TestBarMenuButton(t *testing.T) {
+	var anchor ui.Rect
+	view := func(c *ui.Context) {
+		v := &BarView{
+			ScreenW: 240,
+			ScreenH: 120,
+			OnMenu:  func(r ui.Rect) { anchor = r },
+		}
+		v.Render(c)
 	}
-	menu := tt.Menu()
-	if !slices.Contains(menu, "退出 Gesktop") {
-		t.Fatalf("菜单项 %v 缺少退出入口", menu)
+	tt := ui.NewTester(view, 240, 40)
+	if err := tt.Click("主菜单"); err != nil {
+		t.Fatalf("主菜单不可点击: %v", err)
+	}
+	if anchor.W <= 0 || anchor.H <= 0 {
+		t.Fatalf("menu anchor = %+v, want non-empty bounds", anchor)
+	}
+}
+
+func TestMenuItems(t *testing.T) {
+	var refreshed, closed bool
+	view := &MenuView{
+		Actions: MenuActions{
+			RefreshWallpaper: func() { refreshed = true },
+		},
+		Backdrop: &MenuBackdrop{ScreenW: 260, ScreenH: float32(MenuContentHeight())},
+		OnClose:  func() { closed = true },
+	}
+	tt := ui.NewTester(view.Render, 260, MenuContentHeight())
+	view.Begin()
+	tt.Frame()
+	if err := tt.Click("刷新背景"); err != nil {
+		t.Fatalf("刷新背景不可点击: %v", err)
+	}
+	if !refreshed {
+		t.Fatal("刷新背景没有调用动作")
+	}
+	tt.Advance(500 * time.Millisecond)
+	if !closed {
+		t.Fatal("刷新背景后没有在吸入动画结束时关闭菜单")
+	}
+}
+
+func (v *MenuView) Progress() float32 {
+	if v == nil || v.genie == nil {
+		return 0
+	}
+	return v.genie.Progress()
+}
+
+func TestMenuOpenAnimation(t *testing.T) {
+	view := &MenuView{
+		Backdrop: &MenuBackdrop{ScreenW: 260, ScreenH: float32(MenuContentHeight())},
+	}
+	tt := ui.NewTester(view.Render, 260, MenuContentHeight())
+	view.Begin()
+	tt.Frame()
+	t.Logf("after first frame progress=%v", view.Progress())
+	tt.Advance(130 * time.Millisecond)
+	mid := view.Progress()
+	t.Logf("after 130ms progress=%v", mid)
+	if mid <= 0.01 || mid >= 0.99 {
+		t.Fatalf("mid-animation progress = %v, want between 0 and 1", mid)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if got := view.Progress(); got > 0.01 {
+		t.Fatalf("after animation progress = %v, want 0", got)
 	}
 }
 
