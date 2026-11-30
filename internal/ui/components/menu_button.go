@@ -70,6 +70,14 @@ func GlassMenuButtonWith(c *ui.Context, trigger ui.Element, cfg GenieMenuConfig,
 		}
 	}
 	gspec := cfg.Genie.normalized()
+	// mygo 在按钮按下的那一刻就安排收起菜单，而 Clicked 要到抬起才为真；
+	// 因此在事件阶段提前记下收起意图，让 Sync 同帧把面板挂回去。
+	trigger.HandleInput(func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+			genie.BeginClose()
+		}
+		return false
+	})
 	// 先推进吸入进度；关闭时它暂时保持 Open 为真，让面板播完吸入形变。
 	st.Open = genie.Sync(trigger, st.Open, gspec)
 	// Open 由 mygo 回写；为 false 表示本次才打开或已关闭，清掉上次的离开标记。

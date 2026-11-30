@@ -798,3 +798,49 @@ func TestGenieMenuAlignment(t *testing.T) {
 		t.Fatalf("centered panel center %v is not at button center %v", panelCenter, buttonCenter)
 	}
 }
+
+// TestGenieCloseKeepsPanelOnFirstFrame 验证点击按钮收起期间面板始终在：
+// mygo 会在构建帧时因按钮再次按下移除菜单，若关闭意图等到回写 Open 后才记录，
+// 面板会空一帧再画回来，表现为收起前闪一下。
+func TestGenieCloseKeepsPanelOnFirstFrame(t *testing.T) {
+	d := DefaultGenieSpec().Duration
+	var tt *ui.Tester
+	var panelHistory []bool
+	tt = ui.NewTester(func(c *ui.Context) {
+		// Tester.Click 内部的 settle 会连续跑完点击触发的多帧，只查最后一帧
+		// 会漏掉中间的空白帧；这里在每次构建时记录上一帧的面板状态。
+		if tt != nil {
+			_, shown := tt.Find(genieMenuPanelLabel)
+			panelHistory = append(panelHistory, shown)
+		}
+		ui.Box(c).Absolute().Fill().Background(ui.RGB(20, 20, 30)).ZIndex(-1)
+		trigger := GlassIconButton(c, testMenuIcon(), 24, "主菜单", "主菜单", ui.Start)
+		GlassMenuButton(c, trigger, PanelSpec(), func(m *ui.Menu) { m.Item("刷新背景") })
+	}, 320, 200)
+
+	if err := tt.Click("主菜单"); err != nil {
+		t.Fatalf("open menu: %v", err)
+	}
+	tt.Advance(d)
+	if _, ok := tt.Find(genieMenuPanelLabel); !ok {
+		t.Fatal("menu panel was not drawn after opening")
+	}
+
+	panelHistory = nil
+	if err := tt.Click("主菜单"); err != nil {
+		t.Fatalf("close menu: %v", err)
+	}
+	if len(panelHistory) == 0 {
+		t.Fatal("close click did not build a frame")
+	}
+	for i, shown := range panelHistory {
+		if !shown {
+			t.Fatalf("menu panel disappeared on close-build %d", i)
+		}
+	}
+
+	tt.Advance(d + 50*time.Millisecond)
+	if _, ok := tt.Find(genieMenuPanelLabel); ok {
+		t.Fatal("menu panel is still drawn after the inhale finished")
+	}
+}

@@ -540,10 +540,13 @@ func (genieClearMaterial) PaintMaterial(*ui.Painter, ui.Rect, [4]float32) {}
 // t 由 mygo 的 AnimateTo 推进：0 为正常面板，1 为完全吸入。
 type GenieState struct {
 	want, closing bool
-	t             float32
-	fx            *genieEffect
-	glass         Spec
-	trigger       ui.Element
+	// reopen 表示本帧按钮被点击收起，需要让 mygo 先清掉旧面板再同帧重新挂回，
+	// 否则面板会在收起的第一帧消失，下一帧才回来形成闪烁。
+	reopen  bool
+	t       float32
+	fx      *genieEffect
+	glass   Spec
+	trigger ui.Element
 }
 
 // NewGenieState 创建一份 Genie 状态与复用的着色器效果。初始 t=1，让第一次
@@ -564,6 +567,16 @@ func (s *GenieState) BindTrigger(trigger ui.Element) {
 	}
 }
 
+// BeginClose 在构建帧前记下按钮点击的收起意图。mygo 会在同帧因按钮再次
+// 按下移除面板，因此这里先切到 closing，并标记本帧要把面板重新挂回；
+// 动画目标仍由 Sync 统一推进，避免两处改动画状态。
+func (s *GenieState) BeginClose() {
+	if s == nil || !s.want || s.closing {
+		return
+	}
+	s.want, s.closing, s.reopen = false, true, true
+}
+
 // Sync 在构建面板前调用：推进进度动画，并返回本帧应该交给 mygo 的 Open。
 // 关闭意图会先暂存，让面板带着形变播完再真正移除。
 func (s *GenieState) Sync(trigger ui.Element, open bool, spec GenieSpec) bool {
@@ -576,6 +589,12 @@ func (s *GenieState) Sync(trigger ui.Element, open bool, spec GenieSpec) bool {
 		target = 0
 	}
 	s.t = trigger.AnimateTo(genieKey, target, spec.animation(target))
+	if s.closing && s.reopen {
+		// 收起点击帧给 mygo 传 false：它先按应用意图清掉旧面板，又因按钮
+		// 的 press 在同帧重新打开，面板不会空一帧，t 从 0 连续长出来。
+		s.reopen = false
+		return false
+	}
 	if s.closing && s.t >= 1 {
 		// 本帧 AnimateTo 才到达终点：让 mygo 真正关闭菜单。
 		s.closing = false
