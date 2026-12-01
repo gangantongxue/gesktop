@@ -58,9 +58,13 @@ func captureWindowBackdrop(hwnd uintptr) (*ui.Bitmap, error) {
 		return nil, fmt.Errorf("missing flyout window")
 	}
 	r := windowRect(hwnd)
-	width, height := int(r.Right-r.Left), int(r.Bottom-r.Top)
+	return captureRect(int(r.Left), int(r.Top), int(r.Right-r.Left), int(r.Bottom-r.Top))
+}
+
+// captureRect 截取屏幕上的一个物理像素矩形。
+func captureRect(left, top, width, height int) (*ui.Bitmap, error) {
 	if width <= 0 || height <= 0 {
-		return nil, fmt.Errorf("invalid flyout rect %dx%d", width, height)
+		return nil, fmt.Errorf("invalid capture rect %dx%d", width, height)
 	}
 
 	screenDC, _, _ := procGetDC.Call(0)
@@ -89,7 +93,7 @@ func captureWindowBackdrop(hwnd uintptr) (*ui.Bitmap, error) {
 
 	ret, _, callErr := procBitBlt.Call(
 		memDC, 0, 0, uintptr(width), uintptr(height),
-		screenDC, uintptr(r.Left), uintptr(r.Top),
+		screenDC, uintptr(left), uintptr(top),
 		srcCopy|captureBLT,
 	)
 	if ret == 0 {
