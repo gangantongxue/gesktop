@@ -7,10 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"gesktop/internal/desktop"
 	"gesktop/internal/logging"
+	"gesktop/internal/sysinfo"
 	"gesktop/internal/taskbar"
+	"gesktop/internal/topbar"
 	desktopui "gesktop/internal/ui"
 	"gesktop/internal/wallpaper"
 
@@ -77,7 +80,8 @@ func runApp(safeMode bool) {
 		controller      *taskbar.Controller
 		appBar          *desktop.BarAppBar
 		policy          *desktop.PolicyEngine
-		menu            *desktop.BarMenu
+		popup           *desktop.PopupManager
+		sampler         *sysinfo.Sampler
 		bar             *mygo.Window
 		wallpaperWindow *mygo.Window
 		quitting        atomic.Bool
@@ -89,8 +93,11 @@ func runApp(safeMode bool) {
 		if policy != nil {
 			policy.Stop()
 		}
-		if menu != nil {
-			menu.Close()
+		if popup != nil {
+			popup.Close()
+		}
+		if sampler != nil {
+			sampler.Stop()
 		}
 		// AppBar 必须在窗口销毁前注销，否则 Explorer 可能残留顶部工作区预留。
 		if appBar != nil {
@@ -146,6 +153,47 @@ func runApp(safeMode bool) {
 			"mygoScale", mygoDisplay.ScaleFactor,
 		)
 
+		cfg := topbar.Load(dataDir)
+		barView.Config = cfg
+
+		// 采样器在独立 goroutine 中运行，值变化时只让顶栏重绘。
+		sampler = sysinfo.NewSampler(time.Duration(cfg.Metrics.IntervalMS)*time.Millisecond, func() {
+			if bar != nil {
+				bar.Invalidate()
+			}
+			if popup != nil {
+				popup.Invalidate()
+			}
+		})
+		barView.Snapshot = sampler.Snapshot
+		sampler.Start()
+
+		// 时钟按分钟边界重绘；开启秒时每秒重绘。
+		go func() {
+			for {
+				now := time.Now()
+				var next time.Time
+				if cfg.Clock.Seconds {
+					next = now.Truncate(time.Second).Add(time.Second)
+				} else {
+					next = now.Truncate(time.Minute).Add(time.Minute)
+				}
+				wait := time.Until(next)
+				if wait < 100*time.Millisecond {
+					wait = 100 * time.Millisecond
+				}
+				time.Sleep(wait)
+				if quitting.Load() {
+					return
+				}
+				mygo.RunOnMain(func() {
+					if bar != nil {
+						bar.Invalidate()
+					}
+				})
+			}
+		}()
+
 		if !safeMode {
 			controller, err = taskbar.StartController(stateFile, func(err error) {
 				slog.Error("taskbar guard lost", "err", err)
@@ -183,12 +231,14 @@ func runApp(safeMode bool) {
 		}
 
 		bar = desktop.NewBarWindow(ui.View(barView.Render), mon)
-		menu = desktop.NewBarMenu(bar, menuActions, barView.ScreenW, barView.ScreenH)
-		barView.OnMenu = func(anchor ui.Rect) {
-			if menu != nil {
-				menu.Toggle(anchor)
-			}
-		}
+		popup = desktop.NewPopupManager(bar, menuActions, cfg, sampler.Snapshot, barView.ScreenW, barView.ScreenH)
+
+		barView.OnMenu = func(r ui.Rect) { popup.Toggle(desktop.PopupMainMenu, r) }
+		barView.OnCalendar = func(r ui.Rect) { popup.Toggle(desktop.PopupCalendar, r) }
+		barView.OnWiFi = func(r ui.Rect) { popup.Toggle(desktop.PopupWiFi, r) }
+		barView.OnVolume = func(r ui.Rect) { popup.Toggle(desktop.PopupVolume, r) }
+		barView.OnSettings = func(r ui.Rect) { popup.Toggle(desktop.PopupQuickSettings, r) }
+		barView.OnNotifications = func(r ui.Rect) { popup.Toggle(desktop.PopupNotifications, r) }
 
 		if safeMode {
 			desktop.PlaceBarTop(bar, mon)
@@ -199,19 +249,25 @@ func runApp(safeMode bool) {
 
 		appBar = desktop.NewBarAppBar(bar, desktop.AppBarCallbacks{
 			OnHide: func() {
-				if menu != nil {
-					menu.Close()
+				if popup != nil {
+					popup.Close()
+				}
+				if sampler != nil {
+					sampler.Pause()
 				}
 			},
 			OnScreenChanged: func(m desktop.Monitor) {
 				barView.ScreenW = m.ScreenWidthDIP()
 				barView.ScreenH = m.ScreenHeightDIP()
-				if menu != nil {
-					menu.SetScreenSize(barView.ScreenW, barView.ScreenH)
+				if popup != nil {
+					popup.SetScreenSize(barView.ScreenW, barView.ScreenH)
 				}
 				bar.Invalidate()
 			},
 			OnShown: func(rc desktop.Rect) {
+				if sampler != nil {
+					sampler.Resume()
+				}
 				if err := taskbar.ApplyTopBarWorkAreaIfSPI(stateFile, rc.Bottom); err != nil {
 					slog.Warn("apply SPI top bar work area", "err", err)
 				}
