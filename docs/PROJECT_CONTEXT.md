@@ -21,6 +21,7 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
 - Go 模块：`gesktop`；
 - Go 版本：由 `go.mod` 决定，当前 MyGo v0.10.0 要求 Go 1.27.3 以上；
 - 当前平台优先级：Windows；
+- 顶栏 WiFi/蓝牙开关使用 `github.com/deploymenttheory/go-bindings-winrt` 的 Radio 绑定，只在用户点击时调用；
 - UI：`Content: ui.View(...)`；
 - 禁止使用 `URL`、`Page`、`ui.WebView`；
 - 发布时可考虑 `-tags=mygo_nowebview`。
@@ -113,8 +114,13 @@ cmd/m0probe              Windows 原生行为探针（AppBar、工作区、全�
 cmd/m0probe-bar          MyGo 顶栏 + flyout 焦点探针
 internal/taskbar         任务栏快照、auto-hide、工作区 fallback、guard、状态文件和恢复
 internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、显示器/DPI
-internal/ui              WallpaperRoot / BarRoot / MenuRoot 和玻璃组件
-internal/ui/assets       状态栏菜单图标 SVG 资源（黑/白两版）
+internal/ui              WallpaperRoot / BarRoot / MenuRoot、快捷设置/通知/WiFi/蓝牙/音量面板和玻璃组件
+internal/ui/assets       状态栏、网络、音量、电池和菜单图标 SVG 资源
+internal/sysinfo         性能指标采样与事件驱动的音量/电池/网络状态
+internal/netinfo         当前网络类型、WiFi 状态/扫描/连接
+internal/bluetooth       蓝牙开关、已配对设备
+internal/radio           WinRT Radio 开关封装（WiFi/蓝牙）
+internal/ime             输入法中英文状态与切换
 internal/logging         主进程与 guard 共用的文件日志
 internal/wallpaper       系统壁纸读取、解码和绘制快照
 resources/icon.png       应用图标，由 menu-black.svg 栅格化得到
