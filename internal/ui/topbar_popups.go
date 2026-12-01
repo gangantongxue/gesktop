@@ -1,0 +1,519 @@
+package desktopui
+
+import (
+	"fmt"
+	"sync"
+	"time"
+
+	"gesktop/internal/bluetooth"
+	"gesktop/internal/netinfo"
+	"gesktop/internal/sysinfo"
+	"gesktop/internal/system"
+	"gesktop/internal/topbar"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// BuildCalendar 返回日历弹层的内容构建函数。
+func BuildCalendar() func(*ui.Context) {
+	date := time.Now()
+	return func(c *ui.Context) {
+		t := c.Theme()
+		ui.Column(c).Fill().Padding(14).Gap(10).Children(func() {
+			ui.Text(c, "日历").FontSize(14).FontWeight(600).TextColor(t.Text)
+			ui.Calendar(c, &date).FillWidth()
+		})
+	}
+}
+
+type quickSettingsPage uint8
+
+const (
+	quickPageMain quickSettingsPage = iota
+	quickPageWiFi
+	quickPageBluetooth
+)
+
+// BuildQuickSettings 返回快捷设置弹层的构建函数和清理函数。
+func BuildQuickSettings(cfg topbar.QuickSettingsConfig, snapshot func() sysinfo.Snapshot, repaint func()) (func(*ui.Context), func()) {
+	view := &quickSettingsView{
+		cfg:      cfg,
+		snapshot: snapshot,
+		repaint:  repaint,
+	}
+	return view.render, view.stop
+}
+
+type quickSettingsView struct {
+	cfg      topbar.QuickSettingsConfig
+	snapshot func() sysinfo.Snapshot
+	repaint  func()
+
+	mu        sync.Mutex
+	page      quickSettingsPage
+	wifi      *WiFiPanel
+	bt        *BluetoothPanel
+	volume    volumeState
+	btName    string
+	btEnabled bool
+	btPresent bool
+	btKnown   bool
+	btTried   bool
+	err       string
+}
+
+func (v *quickSettingsView) render(c *ui.Context) {
+	snap := v.snapshot()
+
+	v.mu.Lock()
+	page := v.page
+	v.mu.Unlock()
+
+	switch page {
+	case quickPageWiFi:
+		v.mu.Lock()
+		wifi := v.wifi
+		v.mu.Unlock()
+		if wifi == nil {
+			v.setPage(quickPageMain)
+			v.renderMain(c, snap)
+			return
+		}
+		wifi.Build(c)
+		return
+	case quickPageBluetooth:
+		v.mu.Lock()
+		bt := v.bt
+		v.mu.Unlock()
+		if bt == nil {
+			v.setPage(quickPageMain)
+			v.renderMain(c, snap)
+			return
+		}
+		bt.Build(c)
+		return
+	}
+
+	v.renderMain(c, snap)
+}
+
+func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
+	t := c.Theme()
+	v.startBluetoothProbe()
+
+	v.mu.Lock()
+	btName, btEnabled, btPresent, btKnown, errText := v.btName, v.btEnabled, v.btPresent, v.btKnown, v.err
+	v.mu.Unlock()
+
+	// 顶部比左右多留一点：标题行移除后首行贴着面板上沿，视觉太挤。
+	ui.Column(c).Fill().Padding(26, 14, 18, 14).Gap(10).Children(func() {
+		// 第一行：WiFi 与蓝牙并排，整卡颜色表示开关状态。
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			wifiTitle, wifiSubtitle := "WiFi", "未连接"
+			switch {
+			case !snap.WiFiEnabled:
+				wifiSubtitle = "已关闭"
+			case snap.WiFiSSID != "":
+				wifiTitle = snap.WiFiSSID
+				wifiSubtitle = "已连接"
+			default:
+				wifiSubtitle = "未连接"
+			}
+			tileWiFiIcon := iconWiFiOff
+			if snap.WiFiEnabled {
+				tileWiFiIcon = iconWiFi4
+				if snap.WiFiSSID != "" {
+					tileWiFiIcon = wifiIcon(snap.WiFiSignal)
+				}
+			}
+			v.quickTile(c, tileWiFiIcon, wifiTitle, wifiSubtitle, snap.WiFiEnabled, true,
+				func() { v.toggleWiFi(!snap.WiFiEnabled) },
+				func() { v.openWiFi() })
+
+			btTitle, btSubtitle := "蓝牙", "未知"
+			switch {
+			case !btKnown:
+				btSubtitle = "正在读取"
+			case !btPresent:
+				btSubtitle = "未检测到"
+			case !btEnabled:
+				btSubtitle = "已关闭"
+			case btName != "":
+				btTitle = btName
+				btSubtitle = "已连接"
+			default:
+				btSubtitle = "已开启"
+			}
+			var openBluetooth func()
+			if btPresent {
+				openBluetooth = func() { v.openBluetooth() }
+			}
+			v.quickTile(c, iconBluetooth, btTitle, btSubtitle, btEnabled, btPresent,
+				func() {
+					if btKnown && btPresent {
+						v.toggleBluetooth(!btEnabled)
+					}
+				}, openBluetooth)
+		})
+
+		// 第二部分：音量控制条。
+		if v.cfg.Volume {
+			volumeControl(c, snap, &v.volume)
+		}
+
+		if errText != "" {
+			secondaryText(c, errText, 11)
+		}
+
+		ui.Divider(c).TextColor(t.Border)
+		secondaryText(c, "系统", 11)
+		settingsGrid(c, []settingsItem{
+			{icon: iconDisplay, label: "显示", page: "display"},
+			{icon: iconVolHigh, label: "声音", page: "sound"},
+			{icon: iconPower, label: "电源", page: "power"},
+			{icon: iconBell, label: "通知", page: "notifications"},
+			{icon: iconSet, label: "设置", page: ""},
+		})
+	})
+}
+
+// quickTile 是快捷设置里的开关卡片：整卡颜色表示开关，右上角小按钮进详情页。
+// 开启态用半透明蓝色渐变叠在玻璃面板上，背景仍能透出，形成蓝色液态玻璃观感。
+func (v *quickSettingsView) quickTile(c *ui.Context, icon *ui.SVG, title, subtitle string, on, enabled bool, onToggle, onOpen func()) {
+	t := c.Theme()
+	var border ui.Color
+	switch {
+	case on:
+		border = ui.RGBA(255, 255, 255, 0.45)
+	case t.Dark:
+		border = ui.RGBA(255, 255, 255, 0.14)
+	default:
+		border = ui.RGBA(0, 0, 0, 0.10)
+	}
+
+	tile := ui.Box(c).Grow(1).Height(56).Radius(14).BorderWidth(1).BorderColor(border)
+	if on {
+		// 180° 从上到下：顶部更实、底部更透，边缘留出玻璃高光。
+		tile.Gradient(t.Accent.Alpha(0.58), t.Accent.Alpha(0.32), 180)
+	} else if t.Dark {
+		tile.Background(ui.RGBA(255, 255, 255, 0.07))
+	} else {
+		tile.Background(ui.RGBA(0, 0, 0, 0.04))
+	}
+
+	tile.Children(func() {
+		// 右侧要给竖直居中的详情按钮留位，否则标题会压到箭头下面。
+		main := ui.ButtonBase(c).Fill().Radius(14).Justify(ui.Start)
+		if onOpen != nil {
+			main.Padding(10, 44, 10, 12)
+		} else {
+			main.Padding(10, 12)
+		}
+		if main.Hovered() && enabled {
+			switch {
+			case on:
+				main.Background(ui.RGBA(255, 255, 255, 0.14))
+			case t.Dark:
+				main.Background(ui.RGBA(255, 255, 255, 0.10))
+			default:
+				main.Background(ui.RGBA(0, 0, 0, 0.06))
+			}
+		}
+		main.Children(func() {
+			ui.Row(c).Fill().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Image(c, icon).Size(22, 22).TextColor(t.Text)
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(t.Text).
+						SingleLine().Ellipsis("…")
+					sub := ui.Text(c, subtitle).FontSize(11).TextColor(t.Text).SingleLine().Ellipsis("…")
+					if on {
+						sub.Opacity(0.78)
+					} else {
+						sub.Opacity(0.6)
+					}
+				})
+			})
+		})
+		if main.Clicked() && enabled && onToggle != nil {
+			onToggle()
+		}
+		if onOpen != nil {
+			// 贴右边缘、垂直居中：锚点用 AnchorRight（横向最右、纵向居中），
+			// 再用 Right 往左留出边距，避免压住标题文字。
+			open := ui.ButtonBase(c).Size(28, 28).Radius(8).Justify(ui.Center).
+				Attach(ui.AnchorRight, ui.AnchorRight).Right(8).
+				Tooltip("详细信息")
+			if open.Hovered() {
+				switch {
+				case on:
+					open.Background(ui.RGBA(255, 255, 255, 0.22))
+				case t.Dark:
+					open.Background(ui.RGBA(255, 255, 255, 0.12))
+				default:
+					open.Background(ui.RGBA(0, 0, 0, 0.08))
+				}
+			}
+			open.Children(func() {
+				ui.Image(c, iconChevronRight).Size(15, 15).TextColor(t.Text)
+			})
+			if open.Clicked() && enabled {
+				onOpen()
+			}
+		}
+	})
+}
+
+// settingsItem 是底部设置网格的一项。
+type settingsItem struct {
+	icon  *ui.SVG
+	label string
+	page  string
+}
+
+// settingsGrid 按每行三个排布设置入口；最后一行不足时补空位，
+// 保证各行卡片宽度一致。
+func settingsGrid(c *ui.Context, items []settingsItem) {
+	const cols = 3
+	for i := 0; i < len(items); i += cols {
+		end := min(i+cols, len(items))
+		// 本行实际项数是 end-i，不是 end：end 是累计下标，
+		// 直接拿它和 cols 比会让最后一行永远不补占位。
+		row := items[i:end]
+		ui.Row(c).FillWidth().Height(58).Gap(8).Children(func() {
+			for _, item := range row {
+				settingsGridButton(c, item.icon, item.label, item.page)
+			}
+			for j := len(row); j < cols; j++ {
+				// 占位必须显式 Shrink(0)，否则 Row 会把它压到 0 宽，
+				// 导致最后一行的按钮比上面几行宽、左右不对齐。
+				ui.Box(c).Grow(1).Shrink(0).Height(58)
+			}
+		})
+	}
+}
+
+// settingsGridButton 是「图标在上、文字在下」的设置入口按钮，不再带右侧箭头。
+func settingsGridButton(c *ui.Context, icon *ui.SVG, label, page string) {
+	t := c.Theme()
+	b := ui.ButtonBase(c).Grow(1).Height(58).Radius(12).Padding(6, 4)
+	if b.Hovered() {
+		if t.Dark {
+			b.Background(ui.RGBA(255, 255, 255, 0.10))
+		} else {
+			b.Background(ui.RGBA(0, 0, 0, 0.06))
+		}
+	}
+	b.Children(func() {
+		ui.Column(c).Fill().Gap(5).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			ui.Image(c, icon).Size(19, 19).TextColor(t.Text)
+			ui.Text(c, label).FontSize(11).TextColor(t.Text)
+		})
+	})
+	if b.Clicked() {
+		_ = system.OpenSettings(page)
+	}
+}
+
+func (v *quickSettingsView) toggleWiFi(enable bool) {
+	go func() {
+		if err := netinfo.SetWiFiEnabled(enable); err != nil {
+			v.setErr(err.Error())
+			return
+		}
+		time.Sleep(time.Second)
+		v.setErr("")
+	}()
+}
+
+func (v *quickSettingsView) toggleBluetooth(enable bool) {
+	go func() {
+		if err := bluetooth.SetEnabled(enable); err != nil {
+			v.setErr(err.Error())
+			return
+		}
+		time.Sleep(time.Second)
+		v.setErr("")
+		v.probeBluetooth()
+	}()
+}
+
+func (v *quickSettingsView) openWiFi() {
+	v.mu.Lock()
+	if v.wifi == nil {
+		v.wifi = NewWiFiPanel(v.snapshot, v.repaint, func() {
+			v.mu.Lock()
+			if v.wifi != nil {
+				v.wifi.Stop()
+				v.wifi = nil
+			}
+			v.page = quickPageMain
+			v.mu.Unlock()
+			v.repaint()
+		})
+	}
+	v.page = quickPageWiFi
+	v.mu.Unlock()
+	v.repaint()
+}
+
+func (v *quickSettingsView) openBluetooth() {
+	v.mu.Lock()
+	if v.bt == nil {
+		v.bt = NewBluetoothPanel(v.repaint, func() {
+			v.mu.Lock()
+			if v.bt != nil {
+				v.bt.Stop()
+				v.bt = nil
+			}
+			v.page = quickPageMain
+			v.mu.Unlock()
+			go v.probeBluetooth()
+			v.repaint()
+		})
+	}
+	v.page = quickPageBluetooth
+	v.mu.Unlock()
+	v.repaint()
+}
+
+func (v *quickSettingsView) setPage(page quickSettingsPage) {
+	v.mu.Lock()
+	v.page = page
+	v.mu.Unlock()
+	v.repaint()
+}
+
+func (v *quickSettingsView) setErr(text string) {
+	v.mu.Lock()
+	v.err = text
+	v.mu.Unlock()
+	v.repaint()
+}
+
+func (v *quickSettingsView) startBluetoothProbe() {
+	v.mu.Lock()
+	if v.btTried {
+		v.mu.Unlock()
+		return
+	}
+	v.btTried = true
+	v.mu.Unlock()
+	go v.probeBluetooth()
+}
+
+func (v *quickSettingsView) probeBluetooth() {
+	enabled, present, _ := bluetooth.State()
+	name := ""
+	if present && enabled {
+		if devices, err := bluetooth.Devices(); err == nil {
+			for _, device := range devices {
+				if device.Connected {
+					name = device.Name
+					break
+				}
+			}
+		}
+	}
+	v.mu.Lock()
+	v.btEnabled, v.btPresent, v.btKnown, v.btName = enabled, present, true, name
+	v.mu.Unlock()
+	v.repaint()
+}
+
+func (v *quickSettingsView) stop() {
+	v.mu.Lock()
+	wifi, bt := v.wifi, v.bt
+	v.wifi, v.bt = nil, nil
+	v.mu.Unlock()
+	if wifi != nil {
+		wifi.Stop()
+	}
+	if bt != nil {
+		bt.Stop()
+	}
+}
+
+// BuildNotifications 返回消息中心弹层的内容构建函数。
+func BuildNotifications() func(*ui.Context) {
+	return func(c *ui.Context) {
+		t := c.Theme()
+		ui.Column(c).Fill().Padding(16).Gap(12).Children(func() {
+			ui.Text(c, "消息").FontSize(14).FontWeight(600).TextColor(t.Text)
+			secondaryText(c, "暂无新的消息", 12)
+			actionButton(c, "通知", func() {
+				_ = system.OpenSettings("notifications")
+			})
+		})
+	}
+}
+
+// volumeState 让滑杆在系统回调到达前保持用户刚设置的位置，避免每帧被旧快照拉回。
+type volumeState struct {
+	level       float64
+	muted       bool
+	initialized bool
+	touched     time.Time
+}
+
+func (s *volumeState) sync(snap sysinfo.Snapshot) {
+	if !s.initialized {
+		s.level, s.muted = float64(snap.Volume), snap.Muted
+		s.initialized = true
+		return
+	}
+	// 用户刚操作时以本地值为准；之后才接受外部音量变化。
+	if time.Since(s.touched) > 1500*time.Millisecond {
+		s.level, s.muted = float64(snap.Volume), snap.Muted
+	}
+}
+
+func volumeControl(c *ui.Context, snap sysinfo.Snapshot, state *volumeState) {
+	t := c.Theme()
+	state.sync(snap)
+	ui.Row(c).FillWidth().Height(34).AlignItems(ui.Center).Gap(10).Children(func() {
+		mute := ui.ButtonBase(c).Size(28, 28).Radius(7).Justify(ui.Center).
+			Tooltip("静音")
+		if mute.Hovered() {
+			mute.Background(t.SurfaceHover)
+		}
+		mute.Children(func() {
+			ui.Image(c, volumeIcon(int(state.level+0.5), state.muted)).Size(17, 17)
+		})
+		if mute.Clicked() {
+			state.muted = !state.muted
+			state.touched = time.Now()
+			sysinfo.SetMuted(state.muted)
+		}
+
+		slider := ui.Slider(c, &state.level, 0, 100).Grow(1).Shrink(1).MinWidth(60)
+		if slider.Changed() {
+			state.touched = time.Now()
+			// 与系统音量条一致：拖动音量时自动取消静音，否则用户会以为调节无效。
+			if state.muted {
+				state.muted = false
+				sysinfo.SetMuted(false)
+			}
+			sysinfo.SetVolume(int(state.level + 0.5))
+		}
+		secondaryText(c, fmt.Sprintf("%d%%", int(state.level+0.5)), 11).Width(34)
+	})
+}
+
+// secondaryText 用主题文字色加透明度，保证在玻璃面板上也有足够对比度。
+func secondaryText(c *ui.Context, text string, size float32) ui.Element {
+	return ui.Text(c, text).FontSize(size).TextColor(c.Theme().Text).Opacity(0.62)
+}
+
+func actionButton(c *ui.Context, label string, onClick func()) {
+	t := c.Theme()
+	b := ui.ButtonBase(c).Padding(8, 10).Radius(8).Height(30).Shrink(0)
+	if b.Hovered() {
+		b.Background(t.SurfaceHover)
+	}
+	b.Children(func() {
+		ui.Text(c, label).FontSize(12).TextColor(t.Text)
+	})
+	if b.Clicked() && onClick != nil {
+		onClick()
+	}
+}

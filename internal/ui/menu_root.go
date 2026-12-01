@@ -29,8 +29,13 @@ type MenuBackdrop struct {
 	ScreenH float32
 	X       float32
 	Y       float32
-	// Image 是 flyout 屏幕区域在打开前的截图，大小与 flyout 内容一致。
-	Image *ui.Bitmap
+	// Image 是 flyout 屏幕区域在打开前的截图。ImageW/H 为 0 时它与
+	// flyout 内容同尺寸；否则它是更大区域，按 ImageX/ImageY 裁剪。
+	Image  *ui.Bitmap
+	ImageX float32
+	ImageY float32
+	ImageW float32
+	ImageH float32
 }
 
 const (
