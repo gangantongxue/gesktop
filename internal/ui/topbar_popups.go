@@ -14,12 +14,17 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// panelRoot 统一弹层内容根容器的内边距与间距，避免各面板单独维护导致不一致。
+func panelRoot(c *ui.Context, children func()) {
+	ui.Column(c).Fill().Padding(26, 14, 18, 14).Gap(10).Children(children)
+}
+
 // BuildCalendar 返回日历弹层的内容构建函数。
 func BuildCalendar() func(*ui.Context) {
 	date := time.Now()
 	return func(c *ui.Context) {
 		t := c.Theme()
-		ui.Column(c).Fill().Padding(14).Gap(10).Children(func() {
+		panelRoot(c, func() {
 			ui.Text(c, "日历").FontSize(14).FontWeight(600).TextColor(t.Text)
 			ui.Calendar(c, &date).FillWidth()
 		})
@@ -62,6 +67,27 @@ type quickSettingsView struct {
 	err       string
 }
 
+type quickHeaderMatch struct{ page quickSettingsPage }
+
+// quickPageFade 只做淡入淡出，不位移整页：详情页头部由 Match/Fly 单独做
+// 横向扩张，页面容器再位移会让共享头部在过渡中先偏移再回位。
+var quickPageFade = ui.ElementTransition{
+	Animation: &ui.Animation{Spring: ui.SpringOptions{Duration: 240 * time.Millisecond, Bounce: 0}},
+	// 只让颜色参与过渡；位置/尺寸立即跟随内容，避免 FitContent 改变高度时
+	// 整页被当成布局动画重排，造成内容先偏移再回位。
+	Colors: true,
+	Enter:  &ui.Motion{},
+	Exit:   &ui.Motion{},
+}
+
+func quickHeaderMorphFor(page quickSettingsPage) ui.ElementTransition {
+	return ui.ElementTransition{
+		Animation: &ui.Animation{Spring: ui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.04}},
+		Match:     quickHeaderMatch{page: page},
+		Fly:       true,
+	}
+}
+
 func (v *quickSettingsView) render(c *ui.Context) {
 	snap := v.snapshot()
 
@@ -74,27 +100,33 @@ func (v *quickSettingsView) render(c *ui.Context) {
 		v.mu.Lock()
 		wifi := v.wifi
 		v.mu.Unlock()
-		if wifi == nil {
-			v.setPage(quickPageMain)
-			v.renderMain(c, snap)
+		if wifi != nil {
+			ui.Column(c.Key("quick-wifi-page")).Fill().Transition(quickPageFade).Children(func() {
+				wifi.SetHeaderTransition(quickHeaderMorphFor(quickPageWiFi))
+				wifi.Build(c)
+			})
 			return
 		}
-		wifi.Build(c)
-		return
+		v.setPage(quickPageMain)
 	case quickPageBluetooth:
 		v.mu.Lock()
 		bt := v.bt
 		v.mu.Unlock()
-		if bt == nil {
-			v.setPage(quickPageMain)
-			v.renderMain(c, snap)
+		if bt != nil {
+			ui.Column(c.Key("quick-bt-page")).Fill().Transition(quickPageFade).Children(func() {
+				bt.SetHeaderTransition(quickHeaderMorphFor(quickPageBluetooth))
+				bt.Build(c)
+			})
 			return
 		}
-		bt.Build(c)
-		return
+		v.setPage(quickPageMain)
 	}
 
-	v.renderMain(c, snap)
+	// 主页也放进带 Key 的页面容器：返回时与详情页同层淡入淡出，
+	// 共享头部则从详情页飞回原来的 tile。
+	ui.Column(c.Key("quick-main-page")).Fill().Transition(quickPageFade).Children(func() {
+		v.renderMain(c, snap)
+	})
 }
 
 func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
@@ -105,8 +137,8 @@ func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
 	btName, btEnabled, btPresent, btKnown, errText := v.btName, v.btEnabled, v.btPresent, v.btKnown, v.err
 	v.mu.Unlock()
 
-	// 顶部比左右多留一点：标题行移除后首行贴着面板上沿，视觉太挤。
-	ui.Column(c).Fill().Padding(26, 14, 18, 14).Gap(10).Children(func() {
+	// 顶部比左右多留一点：首行贴着面板上沿时视觉太挤。
+	panelRoot(c, func() {
 		// 第一行：WiFi 与蓝牙并排，整卡颜色表示开关状态。
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			wifiTitle, wifiSubtitle := "WiFi", "未连接"
@@ -128,7 +160,7 @@ func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
 			}
 			v.quickTile(c, tileWiFiIcon, wifiTitle, wifiSubtitle, snap.WiFiEnabled, true,
 				func() { v.toggleWiFi(!snap.WiFiEnabled) },
-				func() { v.openWiFi() })
+				func() { v.openWiFi() }, quickHeaderMorphFor(quickPageWiFi))
 
 			btTitle, btSubtitle := "蓝牙", "未知"
 			switch {
@@ -153,7 +185,7 @@ func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
 					if btKnown && btPresent {
 						v.toggleBluetooth(!btEnabled)
 					}
-				}, openBluetooth)
+				}, openBluetooth, quickHeaderMorphFor(quickPageBluetooth))
 		})
 
 		// 第二部分：音量控制条。
@@ -179,7 +211,7 @@ func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
 
 // quickTile 是快捷设置里的开关卡片：整卡颜色表示开关，右上角小按钮进详情页。
 // 开启态用半透明蓝色渐变叠在玻璃面板上，背景仍能透出，形成蓝色液态玻璃观感。
-func (v *quickSettingsView) quickTile(c *ui.Context, icon *ui.SVG, title, subtitle string, on, enabled bool, onToggle, onOpen func()) {
+func (v *quickSettingsView) quickTile(c *ui.Context, icon *ui.SVG, title, subtitle string, on, enabled bool, onToggle, onOpen func(), headerTransition ui.ElementTransition) {
 	t := c.Theme()
 	var border ui.Color
 	switch {
@@ -192,6 +224,9 @@ func (v *quickSettingsView) quickTile(c *ui.Context, icon *ui.SVG, title, subtit
 	}
 
 	tile := ui.Box(c).Grow(1).Height(56).Radius(14).BorderWidth(1).BorderColor(border)
+	if headerTransition.Match != nil || headerTransition.Enter != nil || headerTransition.Exit != nil || headerTransition.Duration != 0 || headerTransition.Animation != nil || headerTransition.Fly || headerTransition.Size || headerTransition.Colors || headerTransition.Shadows || headerTransition.Height {
+		tile.Transition(headerTransition)
+	}
 	if on {
 		// 180° 从上到下：顶部更实、底部更透，边缘留出玻璃高光。
 		tile.Gradient(t.Accent.Alpha(0.58), t.Accent.Alpha(0.32), 180)
@@ -335,15 +370,12 @@ func (v *quickSettingsView) openWiFi() {
 	if v.wifi == nil {
 		v.wifi = NewWiFiPanel(v.snapshot, v.repaint, func() {
 			v.mu.Lock()
-			if v.wifi != nil {
-				v.wifi.Stop()
-				v.wifi = nil
-			}
 			v.page = quickPageMain
 			v.mu.Unlock()
 			v.repaint()
-		})
+		}, true)
 	}
+	v.wifi.SetHeaderTransition(quickHeaderMorphFor(quickPageWiFi))
 	v.page = quickPageWiFi
 	v.mu.Unlock()
 	v.repaint()
@@ -354,16 +386,13 @@ func (v *quickSettingsView) openBluetooth() {
 	if v.bt == nil {
 		v.bt = NewBluetoothPanel(v.repaint, func() {
 			v.mu.Lock()
-			if v.bt != nil {
-				v.bt.Stop()
-				v.bt = nil
-			}
 			v.page = quickPageMain
 			v.mu.Unlock()
 			go v.probeBluetooth()
 			v.repaint()
-		})
+		}, true)
 	}
+	v.bt.SetHeaderTransition(quickHeaderMorphFor(quickPageBluetooth))
 	v.page = quickPageBluetooth
 	v.mu.Unlock()
 	v.repaint()
@@ -430,7 +459,7 @@ func (v *quickSettingsView) stop() {
 func BuildNotifications() func(*ui.Context) {
 	return func(c *ui.Context) {
 		t := c.Theme()
-		ui.Column(c).Fill().Padding(16).Gap(12).Children(func() {
+		panelRoot(c, func() {
 			ui.Text(c, "消息").FontSize(14).FontWeight(600).TextColor(t.Text)
 			secondaryText(c, "暂无新的消息", 12)
 			actionButton(c, "通知", func() {

@@ -13,7 +13,7 @@ func BuildVolumePanel(snapshot func() sysinfo.Snapshot) func(*ui.Context) {
 	return func(c *ui.Context) {
 		t := c.Theme()
 		snap := snapshot()
-		ui.Column(c).Fill().Padding(14).Gap(10).Children(func() {
+		panelRoot(c, func() {
 			ui.Text(c, "音量").FontSize(14).FontWeight(600).TextColor(t.Text)
 			volumeControl(c, snap, state)
 			ui.Divider(c).TextColor(t.Border)

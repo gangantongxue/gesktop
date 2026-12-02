@@ -106,6 +106,18 @@ var chevronRightSVG []byte
 //go:embed assets/chevron-left.svg
 var chevronLeftSVG []byte
 
+//go:embed assets/eye.svg
+var eyeSVG []byte
+
+//go:embed assets/eye-off.svg
+var eyeOffSVG []byte
+
+//go:embed assets/check.svg
+var checkSVG []byte
+
+//go:embed assets/close.svg
+var closeSVG []byte
+
 var (
 	menuBlack = ui.MustParseSVG(menuBlackSVG)
 	menuWhite = ui.MustParseSVG(menuWhiteSVG)
@@ -142,6 +154,10 @@ var (
 	iconPower        = ui.MustParseSVG(powerSVG)
 	iconChevronRight = ui.MustParseSVG(chevronRightSVG)
 	iconChevronLeft  = ui.MustParseSVG(chevronLeftSVG)
+	iconEye          = ui.MustParseSVG(eyeSVG)
+	iconEyeOff       = ui.MustParseSVG(eyeOffSVG)
+	iconCheck        = ui.MustParseSVG(checkSVG)
+	iconClose        = ui.MustParseSVG(closeSVG)
 )
 
 const (

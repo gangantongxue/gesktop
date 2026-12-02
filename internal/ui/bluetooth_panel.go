@@ -13,8 +13,10 @@ import (
 // BluetoothPanel 显示蓝牙开关和已配对设备。只在面板打开/切换开关时查询，
 // 不做附近设备扫描。
 type BluetoothPanel struct {
-	repaint func()
-	back    func()
+	repaint          func()
+	action           func()
+	actionBack       bool
+	headerTransition ui.ElementTransition
 
 	mu      sync.Mutex
 	enabled bool
@@ -26,9 +28,14 @@ type BluetoothPanel struct {
 	stopped bool
 }
 
-// NewBluetoothPanel 创建蓝牙面板。back 非空时显示返回按钮。
-func NewBluetoothPanel(repaint func(), back func()) *BluetoothPanel {
-	return &BluetoothPanel{repaint: repaint, back: back}
+// NewBluetoothPanel 创建蓝牙面板。action 非空时显示右上角动作按钮。
+func NewBluetoothPanel(repaint func(), action func(), actionBack bool) *BluetoothPanel {
+	return &BluetoothPanel{repaint: repaint, action: action, actionBack: actionBack}
+}
+
+// SetHeaderTransition 设置详情页头部的共享过渡动画。
+func (p *BluetoothPanel) SetHeaderTransition(tr ui.ElementTransition) {
+	p.headerTransition = tr
 }
 
 // Stop 停止面板后续刷新。
@@ -50,27 +57,8 @@ func (p *BluetoothPanel) Build(c *ui.Context) {
 		p.refresh()
 	}
 
-	t := c.Theme()
-	ui.Column(c).Fill().Padding(14).Gap(10).Children(func() {
-		ui.Row(c).FillWidth().Height(28).AlignItems(ui.Center).Gap(6).Children(func() {
-			if p.back != nil {
-				back := ui.ButtonBase(c).Size(24, 24).Radius(6).Justify(ui.Center).Tooltip("返回")
-				if back.Hovered() {
-					back.Background(t.SurfaceHover)
-				}
-				back.Children(func() { ui.Image(c, iconChevronLeft).Size(14, 14) })
-				if back.Clicked() {
-					p.back()
-				}
-			}
-			ui.Text(c, "蓝牙").FontSize(14).FontWeight(600).TextColor(t.Text)
-			ui.Spacer(c)
-			on := enabled
-			sw := ui.Switch(c, &on)
-			if sw.Changed() {
-				p.toggle(on)
-			}
-		})
+	panelRoot(c, func() {
+		p.header(c, enabled, present, known)
 
 		if errText != "" {
 			secondaryText(c, errText, 11)
@@ -92,22 +80,126 @@ func (p *BluetoothPanel) Build(c *ui.Context) {
 		if len(devices) == 0 {
 			secondaryText(c, "暂无已配对设备", 12)
 		}
-		ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
+		ui.Scroll(c).FillWidth().MaxHeight(250).Children(func() {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				for _, device := range devices {
 					p.deviceRow(c, device)
 				}
 			})
 		})
-
-		ui.Divider(c).TextColor(t.Border)
-		actionButton(c, "设置", func() { _ = system.OpenSettings("bluetooth") })
 	})
+}
+
+func (p *BluetoothPanel) header(c *ui.Context, enabled, present, known bool) {
+	t := c.Theme()
+	title, subtitle := bluetoothHeaderText(p, enabled, present, known)
+
+	border := ui.RGBA(255, 255, 255, 0.45)
+	if !enabled {
+		if t.Dark {
+			border = ui.RGBA(255, 255, 255, 0.14)
+		} else {
+			border = ui.RGBA(0, 0, 0, 0.10)
+		}
+	}
+
+	header := ui.Box(c).FillWidth().Height(56).Radius(14).BorderWidth(1).BorderColor(border)
+	if p.headerTransition.Match != nil || p.headerTransition.Enter != nil || p.headerTransition.Exit != nil || p.headerTransition.Duration != 0 || p.headerTransition.Animation != nil || p.headerTransition.Fly || p.headerTransition.Size || p.headerTransition.Colors || p.headerTransition.Shadows || p.headerTransition.Height {
+		header.Transition(p.headerTransition)
+	}
+	if enabled {
+		header.Gradient(t.Accent.Alpha(0.58), t.Accent.Alpha(0.32), 180)
+	} else if t.Dark {
+		header.Background(ui.RGBA(255, 255, 255, 0.07))
+	} else {
+		header.Background(ui.RGBA(0, 0, 0, 0.04))
+	}
+
+	header.Children(func() {
+		// 与快捷设置里的蓝牙 tile 使用同一套内容位置：左侧 12、图标 22、
+		// 间距 10。展开时只让蓝色背景向右撑满，图标和文字不移动。
+		toggle := ui.ButtonBase(c).Fill().Radius(14).Justify(ui.Start).
+			Padding(10, p.headerRightPadding(), 10, 12)
+		if toggle.Hovered() {
+			if enabled {
+				toggle.Background(ui.RGBA(255, 255, 255, 0.10))
+			} else if t.Dark {
+				toggle.Background(ui.RGBA(255, 255, 255, 0.08))
+			} else {
+				toggle.Background(ui.RGBA(0, 0, 0, 0.05))
+			}
+		}
+		toggle.Children(func() {
+			ui.Row(c).Fill().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Image(c, iconBluetooth).Size(22, 22).TextColor(t.Text)
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(t.Text).SingleLine().Ellipsis("…")
+					sub := ui.Text(c, subtitle).FontSize(11).TextColor(t.Text).SingleLine().Ellipsis("…")
+					if enabled {
+						sub.Opacity(0.78)
+					} else {
+						sub.Opacity(0.6)
+					}
+				})
+			})
+		})
+		if toggle.Clicked() && known && present {
+			p.toggle(!enabled)
+		}
+
+		if p.action != nil {
+			actionIcon := iconChevronRight
+			tooltip := "蓝牙设置"
+			if p.actionBack {
+				actionIcon = iconChevronLeft
+				tooltip = "返回"
+			}
+			action := ui.ButtonBase(c).Size(28, 28).Radius(8).Justify(ui.Center).
+				Attach(ui.AnchorRight, ui.AnchorRight).Right(8).Tooltip(tooltip)
+			if action.Hovered() {
+				if enabled {
+					action.Background(ui.RGBA(255, 255, 255, 0.22))
+				} else if t.Dark {
+					action.Background(ui.RGBA(255, 255, 255, 0.12))
+				} else {
+					action.Background(ui.RGBA(0, 0, 0, 0.08))
+				}
+			}
+			action.Children(func() { ui.Image(c, actionIcon).Size(15, 15).TextColor(t.Text) })
+			if action.Clicked() {
+				p.action()
+			}
+		}
+	})
+}
+
+func (p *BluetoothPanel) headerRightPadding() float32 {
+	if p.action != nil {
+		return 44
+	}
+	return 12
+}
+
+func bluetoothHeaderText(p *BluetoothPanel, enabled, present, known bool) (string, string) {
+	switch {
+	case !known:
+		return "蓝牙", "正在读取"
+	case !present:
+		return "蓝牙", "未检测到"
+	case !enabled:
+		return "蓝牙", "已关闭"
+	}
+	for _, d := range p.devices {
+		if d.Connected {
+			return d.Name, "已连接"
+		}
+	}
+	return "蓝牙", "已开启"
 }
 
 func (p *BluetoothPanel) deviceRow(c *ui.Context, device bluetooth.Device) {
 	t := c.Theme()
-	b := ui.ButtonBase(c).FillWidth().Height(42).Padding(6, 8).Radius(8).Justify(ui.Start)
+	b := ui.ButtonBase(c).FillWidth().Height(44).Padding(6, 8).Radius(10).Justify(ui.Start)
 	if b.Hovered() {
 		b.Background(t.SurfaceHover)
 	}

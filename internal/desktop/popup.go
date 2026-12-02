@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"gesktop/internal/sysinfo"
+	"gesktop/internal/system"
 	"gesktop/internal/topbar"
 	desktopui "gesktop/internal/ui"
 
@@ -135,7 +136,9 @@ func (p *PopupManager) Toggle(kind PopupKind, anchor ui.Rect) {
 		width, height, placement = 360, 360, mygo.PlacementBottomEnd
 	case PopupWiFi:
 		v := newContentPopup(&p.backdrop, anchor.W*0.5, 0, nil)
-		panel := desktopui.NewWiFiPanel(p.snapshot, v.Repaint, nil)
+		panel := desktopui.NewWiFiPanel(p.snapshot, v.Repaint, func() {
+			_ = system.OpenSettings("wifi")
+		}, false)
 		v.Build, v.OnDispose = panel.Build, panel.Stop
 		view = v
 		width, height, placement = 360, 420, mygo.PlacementBottomEnd
