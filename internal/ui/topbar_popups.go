@@ -270,23 +270,16 @@ type settingsItem struct {
 	page  string
 }
 
-// settingsGrid 按每行三个排布设置入口；最后一行不足时补空位，
-// 保证各行卡片宽度一致。
+// settingsGrid 按每行最多三个排布设置入口；最后一行不足三个时，
+// 直接由现有按钮平分整行，不补占位。
 func settingsGrid(c *ui.Context, items []settingsItem) {
 	const cols = 3
 	for i := 0; i < len(items); i += cols {
 		end := min(i+cols, len(items))
-		// 本行实际项数是 end-i，不是 end：end 是累计下标，
-		// 直接拿它和 cols 比会让最后一行永远不补占位。
 		row := items[i:end]
 		ui.Row(c).FillWidth().Height(58).Gap(8).Children(func() {
 			for _, item := range row {
 				settingsGridButton(c, item.icon, item.label, item.page)
-			}
-			for j := len(row); j < cols; j++ {
-				// 占位必须显式 Shrink(0)，否则 Row 会把它压到 0 宽，
-				// 导致最后一行的按钮比上面几行宽、左右不对齐。
-				ui.Box(c).Grow(1).Shrink(0).Height(58)
 			}
 		})
 	}
