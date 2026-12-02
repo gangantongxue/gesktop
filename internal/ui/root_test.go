@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"gesktop/internal/sysinfo"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,6 +26,24 @@ func TestBarMenuButton(t *testing.T) {
 	}
 	if anchor.W <= 0 || anchor.H <= 0 {
 		t.Fatalf("menu anchor = %+v, want non-empty bounds", anchor)
+	}
+}
+
+// TestBarBatteryPercent 保证电池图标旁常显精确电量，不依赖会被 32 DIP 窗口裁掉的 tooltip。
+func TestBarBatteryPercent(t *testing.T) {
+	view := func(c *ui.Context) {
+		v := &BarView{
+			ScreenW: 320,
+			ScreenH: 40,
+			Snapshot: func() sysinfo.Snapshot {
+				return sysinfo.Snapshot{HasBattery: true, Battery: 87}
+			},
+		}
+		v.Render(c)
+	}
+	tt := ui.NewTester(view, 320, 40)
+	if _, ok := tt.Find("87%"); !ok {
+		t.Fatalf("电池百分比没有显示；texts = %q", tt.Texts())
 	}
 }
 

@@ -284,16 +284,18 @@ func (v *BarView) renderIcon(c *ui.Context, icon *ui.SVG, tooltip string, onClic
 	}
 }
 
-// renderBattery 只显示电池图标，不可点击。
+// renderBattery 绘制电池图标与精确电量，不可点击。
+// 顶栏窗口只有 32 DIP 高，tooltip 会被裁掉，因此百分比直接显示在图标旁。
 func (v *BarView) renderBattery(c *ui.Context, snap sysinfo.Snapshot) {
-	tooltip := fmt.Sprintf("电量 %d%%", snap.Battery)
+	description := fmt.Sprintf("电量 %d%%", snap.Battery)
 	if snap.BatteryCharging {
-		tooltip += "，正在充电"
+		description += "，正在充电"
 	}
 	icon := batteryIcon(snap.Battery, snap.BatteryCharging)
-	ui.Row(c).Height(barItemHeight).Padding(0, 5).Shrink(0).
-		AlignItems(ui.Center).Tooltip(tooltip).Children(func() {
+	ui.Row(c).Height(barItemHeight).Padding(0, 4).Shrink(0).
+		AlignItems(ui.Center).Gap(3).Description(description).Children(func() {
 		ui.Image(c, icon).Size(barIconSize, barIconSize)
+		ui.Text(c, fmt.Sprintf("%d%%", snap.Battery)).FontSize(12)
 	})
 }
 
@@ -363,7 +365,7 @@ func volumeIcon(volume int, muted bool) *ui.SVG {
 
 // batteryIcon 按电量三档（0 / 1-33 / 34-66 / 67-100）选择竖版三格图标。
 // 充电时中间格子固定显示闪电：0% 仅闪电，1-66% 底格填充，67-100% 底格+顶格填充
-// （中间格子被闪电占用，1-33 与 34-66 视觉合并，精确电量由 tooltip 提供）。
+// （中间格子被闪电占用，1-33 与 34-66 视觉合并，精确电量由图标旁文本提供）。
 func batteryIcon(percent int, charging bool) *ui.SVG {
 	if charging {
 		switch {
