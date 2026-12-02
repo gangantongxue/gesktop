@@ -2,11 +2,13 @@ package desktopui
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"gesktop/internal/bluetooth"
 	"gesktop/internal/netinfo"
+	"gesktop/internal/notify"
 	"gesktop/internal/sysinfo"
 	"gesktop/internal/system"
 	"gesktop/internal/topbar"
@@ -188,9 +190,9 @@ func (v *quickSettingsView) renderMain(c *ui.Context, snap sysinfo.Snapshot) {
 				}, openBluetooth, quickHeaderMorphFor(quickPageBluetooth))
 		})
 
-		// 第二部分：音量控制条。
+		// 第二部分：音量瓦片，蓝色区域表示音量大小。
 		if v.cfg.Volume {
-			volumeControl(c, snap, &v.volume)
+			volumeTile(c, snap, &v.volume)
 		}
 
 		if errText != "" {
@@ -455,18 +457,153 @@ func (v *quickSettingsView) stop() {
 	}
 }
 
-// BuildNotifications 返回消息中心弹层的内容构建函数。
-func BuildNotifications() func(*ui.Context) {
-	return func(c *ui.Context) {
-		t := c.Theme()
-		panelRoot(c, func() {
-			ui.Text(c, "消息").FontSize(14).FontWeight(600).TextColor(t.Text)
-			secondaryText(c, "暂无新的消息", 12)
-			actionButton(c, "通知", func() {
-				_ = system.OpenSettings("notifications")
+// BuildNotifications 返回消息中心弹层的构建函数与清理函数：
+// 打开时启动（幂等）系统通知监听并订阅重绘，关闭时取消订阅。
+func BuildNotifications(repaint func()) (func(*ui.Context), func()) {
+	// 先订阅再启动，避免初始快照发布时漏掉本次重绘。
+	cancel := notify.Default.Subscribe(repaint)
+	notify.Default.Start()
+	return renderNotifications, cancel
+}
+
+// renderNotifications 无通知时只显示一行小字；有通知时以手机风格列出，
+// 提供单条删除与清空，不提供跳转设置的入口。
+func renderNotifications(c *ui.Context) {
+	items := notify.Default.Snapshot()
+	panelRoot(c, func() {
+		if len(items) == 0 {
+			if notify.Default.Status() == notify.StatusDenied {
+				secondaryText(c, "无法读取通知", 11)
+				return
+			}
+			secondaryText(c, "没有通知", 11)
+			return
+		}
+		// 列表头：条目数与清空入口。
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			secondaryText(c, fmt.Sprintf("%d 条通知", len(items)), 11)
+			ui.Spacer(c)
+			actionButton(c, "清空", func() { notify.Default.Clear() })
+		})
+		ui.Scroll(c).FillWidth().MaxHeight(320).Scrollbars(false).Children(func() {
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, item := range items {
+					notificationRow(c, item)
+				}
 			})
 		})
+	})
+}
+
+// notifIconCache 按应用缓存解码后的图标，只在主线程访问。
+var notifIconCache = make(map[string]ui.ImageSource)
+
+// notificationIcon 绘制 32×32 应用图标；无图标或解码失败时留同尺寸占位保持对齐。
+func notificationIcon(c *ui.Context, item notify.Item) {
+	const size = float32(32)
+	key := item.AppID
+	if key == "" {
+		key = item.App
 	}
+	src, ok := notifIconCache[key]
+	if !ok {
+		// 解码失败也缓存 nil，避免每帧重试。
+		src, _ = ui.DecodeImage(item.IconPNG)
+		notifIconCache[key] = src
+	}
+	if src != nil {
+		ui.Image(c, src).Size(size, size)
+		return
+	}
+	// 无图标时用应用名首字母做头像式占位，避免空框像“未加载”。
+	t := c.Theme()
+	initial := "?"
+	if r := []rune(strings.TrimSpace(item.App)); len(r) > 0 {
+		initial = string(r[0])
+	}
+	ph := ui.Box(c).Size(size, size).Radius(8).Children(func() {
+		ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			ui.Text(c, initial).FontSize(15).FontWeight(600).TextColor(t.Accent)
+		})
+	})
+	ph.Background(t.Accent.Alpha(0.22))
+}
+
+// notificationRow 是手机风格的通知行：左侧应用图标，右侧上方小字为应用名称
+// （右端带时间），下方是通知内容。整行点击跳转源应用，悬停出现删除按钮。
+func notificationRow(c *ui.Context, item notify.Item) {
+	t := c.Theme()
+	row := ui.Box(c.Key(fmt.Sprintf("notif-%d", item.ID))).FillWidth().Radius(10)
+	if t.Dark {
+		row.Background(ui.RGBA(255, 255, 255, 0.06))
+	} else {
+		row.Background(ui.RGBA(0, 0, 0, 0.04))
+	}
+	row.Children(func() {
+		// 整行作为跳转按钮，右侧给删除按钮留位。
+		main := ui.ButtonBase(c).Fill().Radius(10).Justify(ui.Start).
+			Padding(8, 38, 8, 10)
+		if main.Hovered() && item.AppID != "" {
+			if t.Dark {
+				main.Background(ui.RGBA(255, 255, 255, 0.10))
+			} else {
+				main.Background(ui.RGBA(0, 0, 0, 0.06))
+			}
+		}
+		main.Children(func() {
+			ui.Row(c).Fill().AlignItems(ui.Center).Gap(10).Children(func() {
+				notificationIcon(c, item)
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Row(c).FillWidth().Children(func() {
+						ui.Text(c, item.App).FontSize(11).TextColor(t.Text).Opacity(0.6).
+							SingleLine().Ellipsis("…")
+						ui.Spacer(c)
+						ui.Text(c, notificationTime(item.Time)).FontSize(10).
+							TextColor(t.Text).Opacity(0.45).Shrink(0)
+					})
+					if item.Title != "" {
+						ui.Text(c, item.Title).FontSize(13).FontWeight(600).
+							TextColor(t.Text).SingleLine().Ellipsis("…")
+					}
+					if item.Body != "" {
+						ui.Text(c, item.Body).FontSize(12).TextColor(t.Text).Opacity(0.7).
+							SingleLine().Ellipsis("…")
+					}
+				})
+			})
+		})
+		if main.Clicked() && item.AppID != "" {
+			_ = system.LaunchApp(item.AppID)
+		}
+
+		// 删除按钮只在悬停行时出现，避免常驻视觉噪音。
+		if row.Hovered() {
+			del := ui.ButtonBase(c).Size(26, 26).Radius(6).Justify(ui.Center).
+				Attach(ui.AnchorRight, ui.AnchorCenter).Right(8).Tooltip("删除通知")
+			if del.Hovered() {
+				if t.Dark {
+					del.Background(ui.RGBA(255, 255, 255, 0.16))
+				} else {
+					del.Background(ui.RGBA(0, 0, 0, 0.10))
+				}
+			}
+			del.Children(func() {
+				ui.Image(c, iconClose).Size(13, 13).TextColor(t.Text).Opacity(0.7)
+			})
+			if del.Clicked() {
+				notify.Default.Remove(item.ID)
+			}
+		}
+	})
+}
+
+// notificationTime 今天只显示时分，更早的补上日期。
+func notificationTime(t time.Time) string {
+	now := time.Now()
+	if now.Year() == t.Year() && now.YearDay() == t.YearDay() {
+		return t.Format("15:04")
+	}
+	return fmt.Sprintf("%d月%d日 %02d:%02d", int(t.Month()), t.Day(), t.Hour(), t.Minute())
 }
 
 // volumeState 让滑杆在系统回调到达前保持用户刚设置的位置，避免每帧被旧快照拉回。
@@ -489,35 +626,84 @@ func (s *volumeState) sync(snap sysinfo.Snapshot) {
 	}
 }
 
-func volumeControl(c *ui.Context, snap sysinfo.Snapshot, state *volumeState) {
+// volumeTile 是音量瓦片，快捷设置与独立音量弹窗共用：整框与 WiFi 瓦片同风格，
+// 蓝色区域表示音量大小，数字居中；左侧图标切换静音，右侧 > 打开声音设置，
+// 点击或拖动瓦片按位置直接调节音量。
+func volumeTile(c *ui.Context, snap sysinfo.Snapshot, state *volumeState) {
 	t := c.Theme()
 	state.sync(snap)
-	ui.Row(c).FillWidth().Height(34).AlignItems(ui.Center).Gap(10).Children(func() {
-		mute := ui.ButtonBase(c).Size(28, 28).Radius(7).Justify(ui.Center).
-			Tooltip("静音")
-		if mute.Hovered() {
-			mute.Background(t.SurfaceHover)
-		}
-		mute.Children(func() {
-			ui.Image(c, volumeIcon(int(state.level+0.5), state.muted)).Size(17, 17)
-		})
-		if mute.Clicked() {
-			state.muted = !state.muted
-			state.touched = time.Now()
-			sysinfo.SetMuted(state.muted)
-		}
 
-		slider := ui.Slider(c, &state.level, 0, 100).Grow(1).Shrink(1).MinWidth(60)
-		if slider.Changed() {
+	// 显示音量：静音时视为 0（不显示静音前的数值），取消静音后恢复原音量。
+	level := int(state.level + 0.5)
+	if state.muted {
+		level = 0
+	}
+
+	tile := ui.Box(c).FillWidth().Height(56).Radius(14).
+		BorderWidth(1).BorderColor(ui.RGBA(255, 255, 255, 0.45))
+	if t.Dark {
+		tile.Background(ui.RGBA(255, 255, 255, 0.07))
+	} else {
+		tile.Background(ui.RGBA(0, 0, 0, 0.04))
+	}
+
+	tile.Children(func() {
+		// 蓝色填充的宽度即音量百分比，渐变与快捷设置瓦片的开启态一致。
+		ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).
+			WidthPercent(float32(level)).Radius(14).PassThrough().
+			Gradient(t.Accent.Alpha(0.58), t.Accent.Alpha(0.32), 180)
+
+		// 交互层：按下/拖动按位置设值；聚焦时方向键同样可调。
+		slider := ui.SliderBase(c, &state.level, 0, 100).Label("音量").Fill()
+		changed := slider.Changed()
+		pressed := slider.Pressed()
+		if changed || pressed {
 			state.touched = time.Now()
-			// 与系统音量条一致：拖动音量时自动取消静音，否则用户会以为调节无效。
+			// 静音时一按下就退出静音：点击位置恰好等于原音量时 Changed 不会触发。
 			if state.muted {
 				state.muted = false
 				sysinfo.SetMuted(false)
 			}
-			sysinfo.SetVolume(int(state.level + 0.5))
+			if changed {
+				sysinfo.SetVolume(int(state.level + 0.5))
+			}
 		}
-		secondaryText(c, fmt.Sprintf("%d%%", int(state.level+0.5)), 11).Width(34)
+
+		// 数字始终居中于整个框，随显示音量即时变化。
+		ui.Text(c, fmt.Sprintf("%d%%", level)).FontSize(13).FontWeight(600).
+			TextColor(t.Text).Attach(ui.AnchorCenter, ui.AnchorCenter).PassThrough()
+
+		// 左侧图标与上方 WiFi 图标左对齐（瓦片内左边距 12），点击切换静音。
+		tooltip := "静音"
+		if state.muted {
+			tooltip = "取消静音"
+		}
+		mute := ui.ButtonBase(c).Size(36, 36).Radius(8).Justify(ui.Center).
+			Attach(ui.AnchorLeft, ui.AnchorLeft).Left(5).Tooltip(tooltip)
+		if mute.Hovered() {
+			mute.Background(ui.RGBA(255, 255, 255, 0.22))
+		}
+		mute.Children(func() {
+			ui.Image(c, volumeIcon(level, state.muted)).Size(22, 22).TextColor(t.Text)
+		})
+		if mute.Clicked() {
+			state.muted = !state.muted
+			state.touched = time.Now()
+			// 只切换静音标志、不清零系统音量：取消静音回到静音前的音量。
+			sysinfo.SetMuted(state.muted)
+		}
+
+		open := ui.ButtonBase(c).Size(28, 28).Radius(8).Justify(ui.Center).
+			Attach(ui.AnchorRight, ui.AnchorRight).Right(8).Tooltip("声音设置")
+		if open.Hovered() {
+			open.Background(ui.RGBA(255, 255, 255, 0.22))
+		}
+		open.Children(func() {
+			ui.Image(c, iconChevronRight).Size(15, 15).TextColor(t.Text)
+		})
+		if open.Clicked() {
+			_ = system.OpenSettings("sound")
+		}
 	})
 }
 

@@ -145,9 +145,11 @@ func (p *PopupManager) Toggle(kind PopupKind, anchor ui.Rect) {
 	case PopupVolume:
 		v := newContentPopup(&p.backdrop, anchor.W*0.5, 0, desktopui.BuildVolumePanel(p.snapshot))
 		view = v
-		width, height, placement = 300, 160, mygo.PlacementBottomEnd
+		// 高度跟随内容：面板内边距 26+18 加上 56 高的音量瓦片。
+		width, height, placement = 300, 100, mygo.PlacementBottomEnd
 	case PopupNotifications:
-		v := newContentPopup(&p.backdrop, anchor.W*0.5, 0, desktopui.BuildNotifications())
+		v := newContentPopup(&p.backdrop, anchor.W*0.5, 0, nil)
+		v.Build, v.OnDispose = desktopui.BuildNotifications(v.Repaint)
 		view = v
 		width, height, placement = 320, 160, mygo.PlacementBottomEnd
 	default:

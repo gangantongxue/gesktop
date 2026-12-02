@@ -80,7 +80,7 @@ func (p *BluetoothPanel) Build(c *ui.Context) {
 		if len(devices) == 0 {
 			secondaryText(c, "暂无已配对设备", 12)
 		}
-		ui.Scroll(c).FillWidth().MaxHeight(250).Children(func() {
+		ui.Scroll(c).FillWidth().MaxHeight(250).Scrollbars(false).Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				for _, device := range devices {
 					p.deviceRow(c, device)

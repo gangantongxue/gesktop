@@ -11,7 +11,9 @@ import (
 
 	"gesktop/internal/desktop"
 	"gesktop/internal/logging"
+	"gesktop/internal/notify"
 	"gesktop/internal/sysinfo"
+	"gesktop/internal/system"
 	"gesktop/internal/taskbar"
 	"gesktop/internal/topbar"
 	desktopui "gesktop/internal/ui"
@@ -75,12 +77,45 @@ func runRestore() error {
 	return taskbar.RestoreStateFile(path, true)
 }
 
+// startBannerSuppression 在通知权限允许后关闭各来源的右下角横幅
+// （ShowBanner=0：横幅隐藏但通知仍进通知中心，监听数据不受影响），
+// 展示交给右上角卡片；权限被拒则确保设置被还原。
+// 定期扫描以覆盖运行期间新增的通知来源。
+func startBannerSuppression(dataDir string) {
+	bakPath := filepath.Join(dataDir, "banner-suppress.bak")
+	go func() {
+		deadline := time.Now().Add(2 * time.Minute)
+		for notify.Default.Status() == notify.StatusUnknown && time.Now().Before(deadline) {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if notify.Default.Status() != notify.StatusAllowed {
+			if err := system.RestoreNotificationBanners(bakPath); err != nil {
+				slog.Warn("restore notification banners", "err", err)
+			}
+			return
+		}
+		if changed, err := system.SuppressNotificationBanners(bakPath); err != nil {
+			slog.Warn("suppress notification banners", "err", err)
+		} else if changed {
+			slog.Info("notification banners suppressed; top-right cards take over")
+		}
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := system.SuppressNotificationBanners(bakPath); err != nil {
+				slog.Debug("rescan notification banners", "err", err)
+			}
+		}
+	}()
+}
+
 func runApp(safeMode bool) {
 	var (
 		controller      *taskbar.Controller
 		appBar          *desktop.BarAppBar
 		policy          *desktop.PolicyEngine
 		popup           *desktop.PopupManager
+		toasts          *desktop.ToastPresenter
 		sampler         *sysinfo.Sampler
 		bar             *mygo.Window
 		wallpaperWindow *mygo.Window
@@ -95,6 +130,9 @@ func runApp(safeMode bool) {
 		}
 		if popup != nil {
 			popup.Close()
+		}
+		if toasts != nil {
+			toasts.Stop()
 		}
 		if sampler != nil {
 			sampler.Stop()
@@ -247,6 +285,11 @@ func runApp(safeMode bool) {
 			return
 		}
 
+		// 右上角通知卡片：启动系统通知监听，权限允许后抑制右下角横幅。
+		toasts = desktop.NewToastPresenter(bar, barView.ScreenW, barView.ScreenH)
+		toasts.Start()
+		startBannerSuppression(dataDir)
+
 		appBar = desktop.NewBarAppBar(bar, desktop.AppBarCallbacks{
 			OnHide: func() {
 				if popup != nil {
@@ -261,6 +304,9 @@ func runApp(safeMode bool) {
 				barView.ScreenH = m.ScreenHeightDIP()
 				if popup != nil {
 					popup.SetScreenSize(barView.ScreenW, barView.ScreenH)
+				}
+				if toasts != nil {
+					toasts.SetScreenSize(barView.ScreenW, barView.ScreenH)
 				}
 				bar.Invalidate()
 			},

@@ -139,7 +139,7 @@ func (p *WiFiPanel) Build(c *ui.Context) {
 			secondaryText(c, "未发现其他 WiFi 网络", 12)
 		}
 
-		ui.Scroll(c).FillWidth().MaxHeight(250).Children(func() {
+		ui.Scroll(c).FillWidth().MaxHeight(250).Scrollbars(false).Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				for _, network := range visible {
 					p.networkRow(c, network, busy, selected)

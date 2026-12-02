@@ -112,11 +112,14 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
 cmd/gesktop              程序入口；单实例、启动/退出顺序、--restore、--safe-mode、guard 模式
 cmd/m0probe              Windows 原生行为探针（AppBar、工作区、全屏状态）
 cmd/m0probe-bar          MyGo 顶栏 + flyout 焦点探针
+cmd/notifyprobe          通知探针（拉取/监听/删除/清空/跳转/横幅抑制与还原）
 internal/taskbar         任务栏快照、auto-hide、工作区 fallback、guard、状态文件和恢复
-internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、显示器/DPI
+internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、右上角通知卡片、显示器/DPI
 internal/ui              WallpaperRoot / BarRoot / MenuRoot、快捷设置/通知/WiFi/蓝牙/音量面板和玻璃组件
 internal/ui/assets       状态栏、网络、音量、电池和菜单图标 SVG 资源
 internal/sysinfo         性能指标采样与事件驱动的音量/电池/网络状态
+internal/notify          系统通知中心监听快照、单条删除/清空、新增通知广播
+internal/system          系统设置页打开、AUMID 应用启动、通知横幅抑制与还原
 internal/netinfo         当前网络类型、WiFi 状态/扫描/连接
 internal/bluetooth       蓝牙开关、已配对设备
 internal/radio           WinRT Radio 开关封装（WiFi/蓝牙）
@@ -129,6 +132,14 @@ docs/PROJECT_CONTEXT.md  本文件，项目全局信息
 docs/WINDOWS_DESKTOP_INTEGRATION.md  Windows 桌面集成设计与实现状态
 docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 ```
+
+## 通知与右上角卡片
+
+- 数据源是 Windows 通知中心（`UserNotificationListener`），首次使用弹系统授权；权限被拒时列表显示“无法读取通知”，且横幅保持系统原样。
+- `NotificationChanged` 事件对未打包应用固定返回 0x80070490（WindowsAppSDK#6172），因此 `internal/notify` 以 800ms 轮询比对 ID 集合检测新增/删除，延迟约一个轮询周期。
+- 消息弹窗：手机风格行（32px 应用图标 + 应用名小字 + 标题/正文，右端时间）；logo 提取时裁掉透明边距（素材画布常数倍大于图案），无 logo 的应用用应用名首字母头像占位；列表滚动条用 `Scrollbars(false)` 隐藏（通知/WiFi/蓝牙同）。行悬停出现删除按钮、列表头“清空”全部。删除同步写回系统通知中心（`RemoveNotification`），跨重启生效，会话内另有 ID 墓碑防止刷新回闪；**`ClearNotifications()` 在本环境固定返回 0x80070490，清空改为拉全量 ID 后逐条 Remove**。行点击按 AUMID 启动源应用（`IApplicationActivationManager`）；系统 API 不暴露原通知的激活参数，深链接跳转不支持。
+- 右上角卡片：`ToastPresenter` 订阅新增通知（仅运行期间的新通知，存量不弹），锚点挂在顶栏下沿右上角、`PlacementBottomEnd` 定位且窗口右缘贴屏幕右缘，内容用 `Translate`+`AnimateTo` **从屏幕右侧滑入/滑出**（`Shadow:false`——系统阴影跟随窗口矩形，滑动时会露空框；圆角由 `prepareMenuWindow` 的 DWM 属性提供）；`Focusable=false` 不抢键盘、5 秒自动关闭、多条排队顺序展示；点击内容跳转源应用，X 只关当前卡片。
+- 横幅抑制：通知权限允许后，把 `HKCU\...\Notifications\Settings\<AUMID>` 的 `ShowBanner` 置 0 并重启 `WpnUserService_*`（最小权限直连 SCM——`mgr.Connect` 请求 `SC_MANAGER_ALL_ACCESS`，非提权会被拒）。该开关只隐藏右下角横幅，通知仍进通知中心、监听数据不受影响；**全局 `ToastEnabled=0` 会直接丢弃新通知，已实测禁止使用**。原值备份在 `%APPDATA%\gesktop\banner-suppress.bak`，启动时应用并每 15 秒扫描新增来源（新来源的首条横幅可能漏出一次）。退出不自动还原（常驻外壳）；权限被拒的下次启动自动还原。手动还原：`bin\debug\tools\notifyprobe.exe -restore -bak "%APPDATA%\gesktop\banner-suppress.bak"`。
 
 ## 构建与启动
 
@@ -203,7 +214,8 @@ docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 18. 双屏和多 DPI 下主屏工作区、副屏任务栏隐藏和恢复正确；
 19. 空闲 8 小时 CPU 接近 0，guard 60s watchdog 正常；
 20. 状态文件损坏时 fail-safe 显示任务栏并退出；
-21. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示。
+21. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示；
+22. 通知权限允许后右下角横幅被抑制、右上角卡片正常展示/自动关闭/点击跳转；权限被拒时横幅保持系统原样，列表显示“无法读取通知”。
 
 ## 文档维护规则
 
