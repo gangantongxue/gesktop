@@ -8,11 +8,11 @@
 **实现状态**
 
 - 壁纸窗口与顶栏窗口已拆分；顶栏注册为顶部 AppBar，菜单改为独立 focusable flyout。
-- 任务栏 auto-hide + `SW_HIDE`、v2 状态文件、SPI fallback、`--restore`、`--safe-mode`、单实例和文件日志已实现。
+- 任务栏硬隐藏（运行期间关闭 auto-hide + `SW_HIDE` + SPI 工作区）、v2 状态文件、`--restore`、`--safe-mode`、单实例和文件日志已实现。
 - guard 会快照并关闭 Windows 原生 Snap Layouts 顶部拖拽布局条和最大化按钮布局浮层（`EnableSnapBar`、`EnableSnapAssistFlyout`），退出时恢复原值。
 - 全屏策略、进程名单、`fullscreen-policy.json`、`Ctrl+Alt+B` 热键已实现。
 - `third_party/mygo` 的 `DisableFocus` fork 保留；`OnNativeMessage` 未加入，AppBar 使用 `SetWindowSubclass`。
-- 已完成 `mygo build` 产物构建和核心冒烟：`--safe-mode` 启动、正常启动、任务栏 auto-hide + `SW_HIDE`（运行期间 `IsWindowVisible=false`）、顶部 AppBar 工作区（150% DPI 下 top=48）、顶栏窗口 2560x48、强杀主进程后 guard 恢复任务栏并删除状态文件。
+- 已完成 `mygo build` 产物构建和核心冒烟：`--safe-mode` 启动、正常启动、任务栏硬隐藏（关闭 auto-hide + `SW_HIDE`，运行期间 `IsWindowVisible=false` 且鼠标触底不唤出）、顶部 AppBar 工作区（150% DPI 下 top=48）、顶栏窗口 2560x48、强杀主进程后 guard 恢复任务栏并删除状态文件。
 - 尚未完成 26H2 上的完整 F/R/D/A 手工验收，尤其是 flyout 焦点、视频/游戏切换和独占全屏。
 
 **修订记录**
@@ -23,6 +23,7 @@
 | 2026-11-30 | v0.1.1 | 修正系统识别：当前系统是 Windows 11 26H2，不是 Windows 10；补充 26H2 验证注意事项 |
 | 2026-11-30 | v0.1.2 | 任务栏 guard 改为 `TaskbarCreated` + `SetWinEventHook` + 60s watchdog；2s 轮询仅作为事件机制失败时的降级 |
 | 2026-11-30 | v0.2 | 实现 M1–M4：窗口拆分、AppBar、auto-hide/工作区、全屏策略、flyout、`--restore`/`--safe-mode`、日志；待手工验收 |
+| 2026-12-03 | v0.3 | 任务栏改为硬隐藏：运行期间清除 `ABS_AUTOHIDE`，避免鼠标触底唤出；工作区改由 `SPI_SETWORKAREA` 维护 |
 
 > **系统识别注意**
 >
@@ -53,8 +54,8 @@
 | 顶栏在视频全屏 | 尽量保留；无边框全屏由 topmost 覆盖，独占全屏无法保留 |
 | 顶栏在游戏全屏 | **隐藏 + 注销 AppBar + 去掉 topmost**，把整个屏幕交给游戏 |
 | 游戏/视频判定 | 前台窗口 + 显示器覆盖 + 进程名单 + `SHQueryUserNotificationState`，事件驱动 + 防抖 |
-| 底部任务栏 | `ABM_SETSTATE(ABS_AUTOHIDE)` + `ShowWindow(SW_HIDE)`；退出恢复原 `ABM_GETSTATE` |
-| 工作区 | 由 Explorer 根据 auto-hide + 顶部 AppBar 自动计算；`SPI_SETWORKAREA` 仅作 fallback |
+| 底部任务栏 | 运行期间清除 `ABS_AUTOHIDE` + `ShowWindow(SW_HIDE)`；退出恢复原 `ABM_GETSTATE` |
+| 工作区 | 由程序用 `SPI_SETWORKAREA` 维护主屏底部；顶部由 AppBar 预留 |
 | 菜单 | 独立 `mygo.NewFlyout`，`Focusable: true`，不再用窗口内 `PopoverMenuButton` |
 | MyGo fork | 保留 `DisableFocus`；上游 issue #2556 仍 open；不要现在删除 |
 | 反作弊 | 不注入、不 hook 游戏、不修改游戏窗口；检测到游戏就完全让出屏幕 |
@@ -62,7 +63,7 @@
 **一句话架构**：
 
 > 保留 Explorer；壁纸窗口继续全屏沉底；顶栏拆成独立 topmost AppBar；
-> 任务栏用 auto-hide + 隐藏窗口；视频全屏保留顶栏，游戏全屏注销 AppBar 并完全让位。
+> 任务栏运行期间关闭 auto-hide 并硬隐藏窗口；视频全屏保留顶栏，游戏全屏注销 AppBar 并完全让位。
 
 ---
 
@@ -526,15 +527,16 @@ SetWinEventHook(
 
 ## 7. 任务栏 auto-hide 与工作区
 
-### 7.1 为什么选 auto-hide
+### 7.1 为什么采用硬隐藏
 
-你接受“修改 Windows 配置，让任务栏始终隐藏，退出恢复”。在这个前提下，`ABM_SETSTATE(ABS_AUTOHIDE)` 是最稳的：
+旧方案用 `ABM_SETSTATE(ABS_AUTOHIDE)` 打开“自动隐藏任务栏”，再 `SW_HIDE`。但 auto-hide 本身就是“收起来 + 鼠标触底重新弹出”的行为：Explorer 会在屏幕底边保留触发区，鼠标一到底部就把任务栏重新 `Show` 出来，guard 再把它藏掉，表现为任务栏闪回。
 
-- Explorer 自己把工作区算成整屏，底部不会留 48px；
-- 多显示器自然生效；
-- 不需要每帧/每次启动写 `SPI_SETWORKAREA`；
-- 不需要广播 `WM_SETTINGCHANGE`；
-- 和顶部 AppBar 组合后，`rcWork = [0, 32, W, H]`，几何最干净。
+当前方案（`mode=window`）：
+
+- **运行期间清除 `ABS_AUTOHIDE`**，底边不再有“悬停唤出”触发器；退出恢复原 `ABM_GETSTATE`；
+- 用 `ShowWindow(SW_HIDE)` 隐藏主/副任务栏窗口，guard 在任务栏被其他程序或 Explorer 重新显示时再隐藏；
+- 非 auto-hide 的任务栏仍会占用底部工作区，因此由程序用 `SPI_SETWORKAREA` 把主屏工作区补满，顶部仍由 AppBar 预留；
+- 多显示器时副屏任务栏窗口同样会被隐藏，但 `SPI_SETWORKAREA` 只作用于主屏，副屏底部保留区暂不处理。
 
 ### 7.2 启动顺序
 
@@ -546,10 +548,9 @@ SetWinEventHook(
    - Shell_TrayWnd / Shell_SecondaryTrayWnd 句柄与可见性
    - 每个显示器的 rcWork / rcMonitor / DPI
 4. 写状态文件（先写，再改）。
-5. ABM_SETSTATE(ABS_AUTOHIDE)（如果原来没开 auto-hide）。
-6. 验证每个显示器 rcWork.bottom == rcMonitor.bottom。
-   如果失败：回退 mode=spi，用 SPI_SETWORKAREA 把 rcWork 设为整屏（顶部暂不加 32）。
-7. ShowWindow(SW_HIDE) 所有任务栏。
+5. 清除 ABS_AUTOHIDE（记录原值，退出恢复）。
+6. ShowWindow(SW_HIDE) 所有任务栏；清除 auto-hide 后 Explorer 可能把任务栏滑回，稍后再隐藏一次。
+7. SPI_SETWORKAREA 把主屏工作区底部补到 rcMonitor.bottom（顶部暂不加 32）。
 8. 启动 guard，等待 READY。
 9. 创建壁纸窗口。
 10. 创建顶栏窗口，注册 AppBar，验证 rcWork.top == 32。
@@ -705,12 +706,12 @@ hideAllTaskbars():
 1. 停止全屏策略。
 2. 关闭菜单 flyout。
 3. 注销顶栏 AppBar（ABM_REMOVE），销毁顶栏窗口。
-4. 恢复任务栏：
-   - 如果原 auto-hide 为 false 且原可见性为 true：ShowWindow(SW_SHOW)；
-   - 如果原 auto-hide 为 true：不要强制 SW_SHOW，让 Explorer 按 auto-hide 管理；
-   - 如果原可见性为 false：保持隐藏。
+4. 恢复任务栏可见性：
+   - mode=window：原可见性为 true 就 ShowWindow(SW_SHOW)，再恢复 auto-hide；
+   - 旧 mode=autohide：原 auto-hide 为 true 时交给 Explorer 管理，不强制 SW_SHOW；
+   - 原可见性为 false：保持隐藏。
 5. ABM_SETSTATE(原 ABM_GETSTATE)。
-6. 如果 mode=spi：恢复每个显示器 rcWork，带 SPIF_SENDCHANGE。
+6. 如果 mode 为 window/spi：恢复主屏 rcWork，带 SPIF_SENDCHANGE。
 7. guard 删除状态文件。
 ```
 
@@ -730,7 +731,8 @@ hideAllTaskbars():
 | Explorer 重启 | 任务栏重建；AppBar 丢失 | guard 重新隐藏；顶栏重新注册 |
 | 系统重启 | 会话状态消失；auto-hide 可能持久化 | 下次启动恢复；或用户手动设置 |
 | AppBar 进程崩溃 | 可能留下 32px 工作区预留 | guard 恢复工作区；Explorer 通常会在 HWND 销毁时清理 |
-| `ABM_SETSTATE` 无效 | 底部仍 48px | 回退 `mode=spi` |
+| `ABM_SETSTATE` 清除 auto-hide 失败 | 鼠标触底可能仍唤出任务栏 | 记录日志；窗口仍被 `SW_HIDE`，由 guard 持续压制 |
+| `SPI_SETWORKAREA` 失败 | 底部仍被任务栏占用 | 记录日志；下次事件/watchdog 重试 |
 
 `ABM_SETSTATE` 是用户设置，Explorer 可能在注销时写回注册表。  
 Raymond Chen 明确警告过：程序不应把用户 auto-hide 设置当局部问题的解决办法。  
@@ -741,33 +743,21 @@ Raymond Chen 明确警告过：程序不应把用户 auto-hide 设置当局部�
 - 状态文件记录原值；
 - guard 恢复；
 - `--restore` 手动恢复；
-- 文档明确“最坏情况是任务栏保持 auto-hide，用户可在设置里关闭”。
+- 文档明确“最坏情况是 auto-hide 设置被临时改动，用户可在设置里重新打开”。
 
-### 7.6 Windows 11 回归与 fallback
+### 7.6 工作区验证
 
-有报告在 Windows 11 22621.1485 上 `ABM_SETSTATE(ABS_AUTOHIDE)` 隐藏后任务栏又弹回：  
-<https://learn.microsoft.com/en-us/answers/questions/1230347/hidden-taskbar-function-is-out-of-work-by-using-sh>
-
-**本机是 26H2 / 26300，不能直接套用 22621 的结论；M0 必须实测。**
-
-启动时必须验证：
+硬隐藏后，任务栏窗口不可见但 Explorer 仍可能占用主屏工作区。启动时必须验证：
 
 ```text
 GetMonitorInfo(monitor).rcWork.bottom == rcMonitor.bottom
 ```
 
-如果不是：
+如果不是，由程序用 `SPI_SETWORKAREA` 把主屏 `rcWork` 设为 `[0, 0, W, H]`（顶部 AppBar 注册后再设为 `[0, 32, W, H]`），不广播 `WM_SETTINGCHANGE`，避免 Explorer 重新预留。
 
-- 回退 `mode=spi`：
-  - 不修改 auto-hide（或恢复原值）；
-  - 用 `SPI_SETWORKAREA` 把每个显示器的 `rcWork` 设为 `[0, 0, W, H]`（顶部 AppBar 注册后再设为 `[0, 32, W, H]`）；
-  - 不广播 `WM_SETTINGCHANGE`（避免 Explorer 重新预留）；
-  - guard 在退出/崩溃时恢复快照。
-- 这个 fallback 的缺点：
-  - 已有最大化窗口可能不会立即变大；
-  - Explorer 可能在某些事件后重新预留；
-  - 需要事件驱动地重新应用。
-- 但它是“auto-hide 不可用”时的兜底，不影响主方案。
+- Explorer 仍可能在某些事件后重新预留底部；guard 在 `TaskbarCreated`、WinEvent、60s watchdog 时重新校验并补满。
+- 已有最大化窗口可能不会立即变大，需要重新调整窗口或等 Explorer 刷新。
+- 该路径现在是主路径，不再是 auto-hide 不可用时的兜底。
 
 ### 7.7 状态文件建议
 
@@ -776,7 +766,7 @@ GetMonitorInfo(monitor).rcWork.bottom == rcMonitor.bottom
   "version": 2,
   "ownerPid": 12345,
   "createdAt": "2026-11-30T...",
-  "mode": "autohide",          // "autohide" | "spi"
+  "mode": "window",            // "window" | "autohide" | "spi" | "legacy"
   "autoHideState": 0,          // ABM_GETSTATE 原值
   "taskbar": {
     "primary": { "handle": 131336, "visible": true },

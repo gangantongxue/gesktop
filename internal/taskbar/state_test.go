@@ -17,7 +17,15 @@ func TestSnapshotValidate(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "valid snapshot",
+			name: "valid window snapshot",
+			state: Snapshot{
+				Version:  stateVersion,
+				OwnerPID: 1,
+				Mode:     modeWindow,
+			},
+		},
+		{
+			name: "valid autohide snapshot",
 			state: Snapshot{
 				Version:  stateVersion,
 				OwnerPID: 1,
@@ -79,6 +87,24 @@ func TestSnapshotValidate(t *testing.T) {
 				t.Fatalf("validate returned error: %v", err)
 			}
 		})
+	}
+}
+
+func TestUsesSPIWorkArea(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		mode string
+		want bool
+	}{
+		{modeWindow, true},
+		{modeSPI, true},
+		{modeAutoHide, false},
+		{modeLegacy, false},
+	} {
+		if got := usesSPIWorkArea(tt.mode); got != tt.want {
+			t.Errorf("usesSPIWorkArea(%q) = %v, want %v", tt.mode, got, tt.want)
+		}
 	}
 }
 

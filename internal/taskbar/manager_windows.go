@@ -83,7 +83,7 @@ func (windowsManager) Snapshot() (Snapshot, error) {
 	}
 	s := Snapshot{
 		Version:       stateVersion,
-		Mode:          modeAutoHide,
+		Mode:          modeWindow,
 		AutoHideState: autoHideState(),
 		WorkAreas:     areas,
 	}
@@ -104,9 +104,10 @@ func (windowsManager) Snapshot() (Snapshot, error) {
 	return s, nil
 }
 
-// Hide 隐藏所有任务栏，并确保工作区底部填满。
-// 主路径使用 Explorer 的 auto-hide；如果 ABM_SETSTATE 或工作区验证失败，
-// 切换到 SPI 兜底并把主屏工作区设为整屏。
+// Hide 隐藏所有任务栏，并确保主屏底部工作区填满。
+// 主路径先关闭 Explorer 的 auto-hide，再用 SW_HIDE 硬隐藏任务栏窗口：
+// auto-hide 会在鼠标触底时重新显示任务栏，单靠 SW_HIDE 无法阻止。
+// 工作区由程序用 SPI 维护；旧状态文件仍按 auto-hide 策略处理。
 func (windowsManager) Hide(s *Snapshot) (bool, error) {
 	changed := false
 
@@ -117,7 +118,14 @@ func (windowsManager) Hide(s *Snapshot) (bool, error) {
 		}
 	}
 
+	if s.Mode == modeWindow {
+		if !disableAutoHide() {
+			slog.Warn("taskbar manager: clear ABS_AUTOHIDE failed; bottom edge may still reveal the taskbar")
+		}
+	}
+
 	if s.Mode == modeAutoHide {
+		// 兼容旧状态文件：旧策略依赖 Explorer 的 auto-hide。
 		current := autoHideState()
 		if current&absAutoHide == 0 {
 			if !setAutoHideState(current | absAutoHide) {
@@ -144,18 +152,18 @@ func (windowsManager) Hide(s *Snapshot) (bool, error) {
 			s.Mode = modeSPI
 			changed = true
 		}
-	}
-	if s.Mode == modeSPI {
-		// SPI 模式下顶栏 AppBar 可能已经把工作区顶部设为 32px；
-		// 只有底部仍被任务栏占用时才重新写整屏，避免每次 watchdog 把顶栏预留抹掉。
-		filled, err := primaryBottomFilled()
-		if err != nil {
-			return changed, err
+	} else if s.Mode == modeWindow {
+		// 清除 auto-hide 时 Explorer 可能正把任务栏滑回屏幕，稍后再隐藏一次。
+		if hideTaskbars(s) {
+			changed = true
 		}
-		if !filled {
-			if err := applyFullPrimaryWorkArea(); err != nil {
-				return changed, fmt.Errorf("apply SPI work area: %w", err)
-			}
+	}
+
+	if usesSPIWorkArea(s.Mode) {
+		// 只补底部，不改顶部：AppBar 的 32px 预留必须保留，
+		// 否则每次 guard recheck（启动阶段任务栏底边可能短暂未填满）都会把顶栏工作区抹掉。
+		if err := applyBottomPrimaryWorkArea(); err != nil {
+			return changed, fmt.Errorf("apply SPI work area: %w", err)
 		}
 	}
 
@@ -167,6 +175,11 @@ func (windowsManager) Restore(s Snapshot) error {
 
 	// 原 auto-hide 开启时不强制显示，交给 Explorer 的 auto-hide 管理。
 	show := s.Mode == modeLegacy || s.AutoHideState&absAutoHide == 0
+	if s.Mode == modeWindow {
+		// 新模式下任务栏是程序主动 SW_HIDE 的，退出时必须按原可见性显式恢复；
+		// 仅恢复 auto-hide 设置不一定能把已隐藏的窗口重新显示出来。
+		show = true
+	}
 	if s.Taskbar.Primary.Visible && show {
 		if h := uintptr(s.Taskbar.Primary.Handle); h != 0 && isWindow(h) {
 			showWindow(h, swShow)
@@ -188,7 +201,7 @@ func (windowsManager) Restore(s Snapshot) error {
 		}
 	}
 
-	if s.Mode == modeSPI {
+	if usesSPIWorkArea(s.Mode) {
 		if err := restorePrimaryWorkArea(s.WorkAreas); err != nil {
 			errs = append(errs, err)
 		}
@@ -242,6 +255,30 @@ func setAutoHideState(state uint32) bool {
 	}
 	ret, _, _ := procSHAppBarMessage.Call(abmSetState, uintptr(unsafe.Pointer(&abd)))
 	return ret != 0
+}
+
+// disableAutoHide 在运行期间清除 ABS_AUTOHIDE。
+// auto-hide 会让 Explorer 在鼠标触底时重新显示任务栏，单靠 SW_HIDE 无法阻止。
+// 返回 false 表示系统拒绝修改；此时隐藏继续，但悬停唤出可能仍会发生。
+func disableAutoHide() bool {
+	current := autoHideState()
+	if current&absAutoHide == 0 {
+		return true
+	}
+	if !setAutoHideState(current &^ absAutoHide) {
+		return false
+	}
+	// 等 Explorer 应用设置，避免紧接着的 SW_HIDE 与唤出动画竞争。
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		if autoHideState()&absAutoHide == 0 {
+			return true
+		}
+		if time.Until(deadline) <= 0 {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func hideTaskbars(s *Snapshot) bool {
@@ -309,18 +346,23 @@ func applyFullPrimaryWorkArea() error {
 	return setPrimaryWorkArea(primary.Monitor, false)
 }
 
-// primaryBottomFilled 只检查主屏底部是否被任务栏占用。
-// SPI 模式可能由顶栏 AppBar 预留顶部，不能用整屏矩形比较。
-func primaryBottomFilled() (bool, error) {
+// applyBottomPrimaryWorkArea 把主屏工作区底部补到显示器底边，同时保留当前顶部值。
+// AppBar 在顶部预留 32 DIP，整屏写入会把这段预留抹掉，所以不能复用 applyFullPrimaryWorkArea。
+func applyBottomPrimaryWorkArea() error {
 	areas, err := enumerateMonitors()
 	if err != nil {
-		return false, fmt.Errorf("enumerate monitors: %w", err)
+		return fmt.Errorf("enumerate monitors: %w", err)
 	}
 	primary, ok := primaryArea(areas)
 	if !ok {
-		return false, errors.New("no primary monitor")
+		return errors.New("no primary monitor")
 	}
-	return primary.Work.Bottom == primary.Monitor.Bottom, nil
+	if primary.Work.Bottom == primary.Monitor.Bottom {
+		return nil
+	}
+	r := primary.Work
+	r.Bottom = primary.Monitor.Bottom
+	return setPrimaryWorkArea(r, false)
 }
 
 func applyTopPrimaryWorkArea(topPx int32) error {

@@ -13,9 +13,12 @@ import (
 const (
 	stateVersion = 2
 
-	// modeAutoHide 是主路径：由 Explorer 维护 auto-hide 工作区。
+	// modeWindow 是主路径：运行期间关闭 auto-hide，直接隐藏任务栏窗口，
+	// 再由程序写主屏工作区。auto-hide 会在鼠标触底时重新显示任务栏，不能用它。
+	modeWindow = "window"
+	// modeAutoHide 是旧版主路径：由 Explorer 维护 auto-hide 工作区。仅用于兼容残留状态。
 	modeAutoHide = "autohide"
-	// modeSPI 是 auto-hide 在系统上不可用时的兜底：由程序直接写主屏工作区。
+	// modeSPI 是旧版兜底：由程序直接写主屏工作区。行为与 modeWindow 相同。
 	modeSPI = "spi"
 	// modeLegacy 用于兼容第一阶段只记录任务栏可见性的状态文件。
 	modeLegacy = "legacy"
@@ -109,7 +112,7 @@ func (s Snapshot) validate() error {
 		return errors.New("invalid owner pid in taskbar state")
 	}
 	switch s.Mode {
-	case modeAutoHide, modeSPI, modeLegacy:
+	case modeWindow, modeAutoHide, modeSPI, modeLegacy:
 	default:
 		return fmt.Errorf("unsupported taskbar state mode %q", s.Mode)
 	}
@@ -216,8 +219,14 @@ func RecoverStaleState(path string) error {
 	return RemoveState(path)
 }
 
-// ApplyFullWorkAreaIfSPI 在状态文件记录 mode=spi 时把主屏工作区设为整屏。
-// 顶栏因游戏/视频全屏而注销 AppBar 后调用，保证 fallback 模式下屏幕底部和顶部都不留空。
+// usesSPIWorkArea 报告该模式是否由程序直接维护主屏工作区。
+// auto-hide 模式交给 Explorer 计算，其余模式都需要程序写入。
+func usesSPIWorkArea(mode string) bool {
+	return mode == modeWindow || mode == modeSPI
+}
+
+// ApplyFullWorkAreaIfSPI 在程序维护工作区的模式（window/spi）下把主屏工作区设为整屏。
+// 顶栏因游戏/视频全屏而注销 AppBar 后调用，保证屏幕底部和顶部都不留空。
 // auto-hide 模式不需要，Explorer 会自动重算。
 func ApplyFullWorkAreaIfSPI(path string) error {
 	s, err := ReadState(path)
@@ -227,14 +236,14 @@ func ApplyFullWorkAreaIfSPI(path string) error {
 	if err != nil {
 		return err
 	}
-	if s.Mode != modeSPI {
+	if !usesSPIWorkArea(s.Mode) {
 		return nil
 	}
 	return applyFullPrimaryWorkArea()
 }
 
-// ApplyTopBarWorkAreaIfSPI 在 mode=spi 时把主屏工作区顶部设到 topPx（顶栏底边），
-// 让 fallback 模式也能为顶栏预留空间。auto-hide 模式不需要，AppBar 会让 Explorer 重算。
+// ApplyTopBarWorkAreaIfSPI 在程序维护工作区的模式（window/spi）下把主屏工作区顶部设到 topPx（顶栏底边），
+// 让工作区也能为顶栏预留空间。auto-hide 模式不需要，AppBar 会让 Explorer 重算。
 func ApplyTopBarWorkAreaIfSPI(path string, topPx int32) error {
 	s, err := ReadState(path)
 	if errors.Is(err, errStateNotFound) {
@@ -243,7 +252,7 @@ func ApplyTopBarWorkAreaIfSPI(path string, topPx int32) error {
 	if err != nil {
 		return err
 	}
-	if s.Mode != modeSPI {
+	if !usesSPIWorkArea(s.Mode) {
 		return nil
 	}
 	return applyTopPrimaryWorkArea(topPx)
