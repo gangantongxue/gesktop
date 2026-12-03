@@ -42,7 +42,7 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
   - 打开前截取 flyout 屏幕区域，玻璃直接采样实际被压在下面的应用；截取失败时才回退到壁纸裁剪；
   - 菜单高度由菜单项数量和固定内边距计算，不保留多余空白；
   - 菜单打开期间以 20ms 短轮询检测菜单外鼠标按下，点击任何菜单外位置都会关闭，不依赖焦点变化；
-  - flyout 关闭系统阴影和 DWM 边框，只保留 Genie 玻璃自身的 rim；否则动画时窗口矩形会留下灰色轮廓；
+  - flyout 关闭系统阴影、DWM 边框和 DWM 圆角偏好（`DWMWCP_DONOTROUND`），只保留 Genie 玻璃自身的 rim；`DWMWCP_ROUND` 会让 DWM 给整个窗口矩形投一层阴影，而 Genie 只收缩面板内容，动画中会留下静止的灰色阴影外框；面板圆角由玻璃 `Radius` 自绘；
   - 菜单项关闭和 Esc 会先播放 Genie 吸入动画，动画结束后才销毁 flyout 窗口。
 
 ### 任务栏策略
@@ -138,7 +138,7 @@ docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 - 数据源是 Windows 通知中心（`UserNotificationListener`），首次使用弹系统授权；权限被拒时列表显示“无法读取通知”，且横幅保持系统原样。
 - `NotificationChanged` 事件对未打包应用固定返回 0x80070490（WindowsAppSDK#6172），因此 `internal/notify` 以 800ms 轮询比对 ID 集合检测新增/删除，延迟约一个轮询周期。
 - 消息弹窗：手机风格行（32px 应用图标 + 应用名小字 + 标题/正文，右端时间）；logo 提取时裁掉透明边距（素材画布常数倍大于图案），无 logo 的应用用应用名首字母头像占位；列表滚动条用 `Scrollbars(false)` 隐藏（通知/WiFi/蓝牙同）。行悬停出现删除按钮、列表头“清空”全部。删除同步写回系统通知中心（`RemoveNotification`），跨重启生效，会话内另有 ID 墓碑防止刷新回闪；**`ClearNotifications()` 在本环境固定返回 0x80070490，清空改为拉全量 ID 后逐条 Remove**。行点击按 AUMID 启动源应用（`IApplicationActivationManager`）；系统 API 不暴露原通知的激活参数，深链接跳转不支持。
-- 右上角卡片：`ToastPresenter` 订阅新增通知（仅运行期间的新通知，存量不弹），锚点挂在顶栏下沿右上角、`PlacementBottomEnd` 定位且窗口右缘贴屏幕右缘，内容用 `Translate`+`AnimateTo` **从屏幕右侧滑入/滑出**（`Shadow:false`——系统阴影跟随窗口矩形，滑动时会露空框；圆角由 `prepareMenuWindow` 的 DWM 属性提供）；`Focusable=false` 不抢键盘、5 秒自动关闭、多条排队顺序展示；点击内容跳转源应用，X 只关当前卡片。
+- 右上角卡片：`ToastPresenter` 订阅新增通知（仅运行期间的新通知，存量不弹），锚点挂在顶栏下沿右上角、`PlacementBottomEnd` 定位且窗口右缘贴屏幕右缘，内容用 `Translate`+`AnimateTo` **从屏幕右侧滑入/滑出**（`Shadow:false` + `prepareMenuWindow` 的 `DWMWCP_DONOTROUND`——系统阴影跟随窗口矩形，滑动时会露空框；卡片圆角由 `BuildToastCard` 自带的 `Radius(12)` 提供，不依赖 DWM）；`Focusable=false` 不抢键盘、5 秒自动关闭、多条排队顺序展示；点击内容跳转源应用，X 只关当前卡片。
 - 横幅抑制：通知权限允许后，把 `HKCU\...\Notifications\Settings\<AUMID>` 的 `ShowBanner` 置 0 并重启 `WpnUserService_*`（最小权限直连 SCM——`mgr.Connect` 请求 `SC_MANAGER_ALL_ACCESS`，非提权会被拒）。该开关只隐藏右下角横幅，通知仍进通知中心、监听数据不受影响；**全局 `ToastEnabled=0` 会直接丢弃新通知，已实测禁止使用**。原值备份在 `%APPDATA%\gesktop\banner-suppress.bak`，启动时应用并每 15 秒扫描新增来源（新来源的首条横幅可能漏出一次）。退出不自动还原（常驻外壳）；权限被拒的下次启动自动还原。手动还原：`bin\debug\tools\notifyprobe.exe -restore -bak "%APPDATA%\gesktop\banner-suppress.bak"`。
 
 ## 构建与启动
