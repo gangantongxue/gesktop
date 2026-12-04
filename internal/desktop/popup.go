@@ -7,6 +7,7 @@ import (
 	"gesktop/internal/sysinfo"
 	"gesktop/internal/system"
 	"gesktop/internal/topbar"
+	"gesktop/internal/tray"
 	desktopui "gesktop/internal/ui"
 
 	"github.com/egoist/mygo"
@@ -24,6 +25,7 @@ const (
 	PopupWiFi
 	PopupVolume
 	PopupNotifications
+	PopupTrayOverflow
 )
 
 // PopupView 是所有顶栏弹层视图需要实现的接口。
@@ -48,6 +50,11 @@ type PopupManager struct {
 	backdrop         desktopui.MenuBackdrop
 	watchDone        chan struct{}
 	suppressToggle   time.Time
+
+	// 扩展托盘弹层的数据与动作：每帧读取，应用启停后内容自动更新。
+	trayItems func() []tray.Item
+	trayOpen  func(tray.Item)
+	trayMenu  func(tray.Item)
 }
 
 func NewPopupManager(
@@ -92,6 +99,23 @@ func (p *PopupManager) Kind() PopupKind {
 		return PopupNone
 	}
 	return p.kind
+}
+
+// SetTraySource 设置扩展托盘弹层的数据与动作来源。items 每帧调用，
+// 因此应用启停、固定/取消固定后弹层内容会自动更新。
+func (p *PopupManager) SetTraySource(items func() []tray.Item, open, menu func(tray.Item)) {
+	if p == nil {
+		return
+	}
+	p.trayItems, p.trayOpen, p.trayMenu = items, open, menu
+}
+
+// ToggleTrayOverflow 打开或关闭扩展托盘弹层，anchor 是下箭头按钮的矩形。
+func (p *PopupManager) ToggleTrayOverflow(anchor ui.Rect) {
+	if p == nil || p.parent == nil {
+		return
+	}
+	p.Toggle(PopupTrayOverflow, anchor)
 }
 
 // Toggle 打开或关闭指定类型的弹层。
@@ -152,6 +176,27 @@ func (p *PopupManager) Toggle(kind PopupKind, anchor ui.Rect) {
 		v.Build, v.OnDispose = desktopui.BuildNotifications(v.Repaint)
 		view = v
 		width, height, placement = 320, 160, mygo.PlacementBottomEnd
+	case PopupTrayOverflow:
+		if p.trayItems == nil {
+			return
+		}
+		v := newContentPopup(&p.backdrop, 0, 0, nil)
+		// 点图标后激活应用并收起弹层；内容本身每帧从 p.trayItems 读最新列表。
+		open := func(it tray.Item) {
+			if p.trayOpen != nil {
+				p.trayOpen(it)
+			}
+			if p.view != nil {
+				p.view.RequestClose(nil)
+			}
+			if p.flyout != nil {
+				p.flyout.Invalidate()
+			}
+		}
+		v.Build = desktopui.BuildTrayOverflow(p.trayItems, open, p.trayMenu)
+		view = v
+		// 宽度由 8 列 × 28 DIP 格子加内边距算出，高度交给 FitContent。
+		width, height, placement = 300, 76, mygo.PlacementBottomEnd
 	default:
 		return
 	}

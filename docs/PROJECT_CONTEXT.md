@@ -13,6 +13,7 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
 - 资源占用尽可能低；
 - 壁纸窗口全屏、无边框、无系统标题栏，沉在普通窗口之下；
 - 顶栏是独立的 32 DIP 窗口，普通/最大化窗口下始终可见；
+- 底部 Dock 是独立的置顶透明悬浮窗，常驻/运行中应用图标居中悬浮，不预留底部工作区；
 - 视频全屏尽量保留顶栏；游戏全屏隐藏顶栏并让出整个显示器；
 - Windows 任务栏在 Gesktop 运行期间隐藏，退出后恢复原状。
 
@@ -44,6 +45,12 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
   - 菜单打开期间以 20ms 短轮询检测菜单外鼠标按下，点击任何菜单外位置都会关闭，不依赖焦点变化；
   - flyout 关闭系统阴影、DWM 边框和 DWM 圆角偏好（`DWMWCP_DONOTROUND`），只保留 Genie 玻璃自身的 rim；`DWMWCP_ROUND` 会让 DWM 给整个窗口矩形投一层阴影，而 Genie 只收缩面板内容，动画中会留下静止的灰色阴影外框；面板圆角由玻璃 `Radius` 自绘；
   - 菜单项关闭和 Esc 会先播放 Genie 吸入动画，动画结束后才销毁 flyout 窗口。
+- **Dock 窗口**：`DockRoot`，底部居中悬浮、`Panel + DisableFocus + AlwaysOnTop`；
+  - 不注册 AppBar、不预留底部工作区，作为置顶透明悬浮窗覆盖在普通窗口之上；
+  - 宽度随图标数量变化，每轮按 `SetWindowPos` 重新居中，因此**不能设 `DisableMove`**（mygo 会给不可移动的窗口强制 `SWP_NOMOVE`，窗口会卡在原点）；
+  - 圆角由 `ClipInset` 自绘，并用 `prepareDockWindow` 关掉 DWM 圆角偏好与边框色；
+- **吸入动画窗口**：`GenieOverlayView`，尺寸等于目标窗口矩形的透明置顶窗；
+  - 只在 Dock 触发最小化/恢复的 300ms 内出现，Z 序压在 Dock 之下，`WS_EX_NOACTIVATE` 不抢焦点。
 
 ### 任务栏策略
 
@@ -93,6 +100,34 @@ Gesktop 以 Windows 桌面层应用的形式实现自定义桌面：
 - 不使用透明全屏窗口；
 - 不使用 `OnLeaveFullScreen` 强制抢回前台。
 
+### 底部 Dock
+
+macOS Dock 风格的悬浮应用条，配置与布局常量在 `internal/dock`：
+
+- 顺序固定为「常驻区 → 分割线 → 运行中区 → 回收站」；图标 48 DIP、Dock 高 72 DIP、悬停放大到约 64。只要有一个应用图标就保留分割线（单侧为空也画），分割线本身是跨区拖拽的投放目标，拖上去即切换常驻状态。
+- 悬停放大只改视觉变换不改布局（`TransformOrigin(0.5,1)`，在 72 DIP 内向上生长），因此相邻图标不互相推挤；放大中的图标按与悬停位的距离抬高 `ZIndex`，不会被后画的邻居裁掉。放大倍数用**上一帧**的悬停序号算，整帧取同一个快照，否则先画的图标会拿到新值、左右不对称。
+- 拖拽改序、右键菜单这类会改列表的动作排队到本帧画完再执行，避免遍历中途换掉 `Pinned/Running`。
+- 应用分组键：AUMID 优先，否则小写 exe 路径；同一应用只显示一个图标，激活时取 z 序最前的主窗口。图标提示用可执行文件名（`appwin.DisplayName`），不用会随文档变化的窗口标题。
+- 配置写 `dock.json`（开关、常驻、运行顺序），用 `encoding/json/v2`；默认常驻清单为空。
+- 图标取不到时按退避重试（约 15 秒，连续失败后放慢到 60 秒），图标补上后由重绘签名触发重绘；应用图标带圆角裁剪。
+- Dock 玻璃材质与顶栏共用 `internal/ui` 的 `barGlassSpec`，只有圆角不同；刷新壁纸时顶栏与 Dock 同时重绘。
+- **不注册 AppBar、不预留底部工作区**，否则会和 `internal/taskbar` 的 `applyBottomPrimaryWorkArea` / `guard.recheck()` 打架，把底部工作区顶掉。
+- 显示由「配置开关」和「全屏策略」两个来源合成：任意全屏策略下隐藏、退出全屏恢复；顶栏仍按 `mediaTopBar` 独立决定。
+- 吸入动画只对从 Dock 触发的最小化/恢复生效：最小化前用 `PrintWindow(PW_RENDERFULLCONTENT)` 截快照（失败回退 `captureRect`），**快照必须在最小化之前截**，恢复时拿缓存的快照倒放，没有快照就退回普通切换。动画期间临时关掉目标窗口的 `DWMWA_TRANSITIONS_FORCEDISABLED`，否则系统的最小化/恢复动画会和吸入动画各播各的。
+
+### 顶栏托盘条
+
+把 Windows 通知区图标展开到顶栏右侧、时钟与右侧按钮组之间；数据与过滤在 `internal/tray`，绘制在 `internal/ui/tray_strip.go`：
+
+- 数据源 `HKCU\Control Panel\NotifyIconSettings`：`ExecutablePath` 可能带已知文件夹 GUID 前缀，需 `SHGetKnownFolderPath` 还原；`IconSnapshot` 是 Windows 存的 PNG，缺失时回退 `Shell.FileIcon`；`IsPromoted=1` 是用户在 Windows 里设为常驻通知区的图标。
+- `explorer.exe`、`rundll32.exe`、`dllhost.exe` 等外壳宿主注册的托盘图标会被过滤；同名重复项按名字合并、常驻项优先，避免出现多个 USB / 英伟达图标。
+- 注册表条目**不随进程退出删除**，必须用运行进程表按文件名滤掉陈旧项（只比文件名不比全路径，注册表里的路径和进程报告的未必一致）。
+- 3 秒轮询：注册表和进程表在后台线程读，图标解码与写视图回到主线程；每轮更新同时刷新已打开的扩展弹层。
+- 顶栏**只直接显示**两类图标：`Pinned` 命中，或 Windows 里 `IsPromoted=1` 的常驻项；其余非 `Off` 图标全部收进扩展弹层。`Hidden` 能把 Windows 常驻项压回扩展层，`Off` 两处都不出现。默认 `Pinned` 含 `*clash*`，使当前环境只有 Clash 直接显示。
+- **布局硬约束**：托盘条不得越过中间时钟、也不得贴太近。可用宽度 = 屏宽 − 玻璃内边距 − 时钟右缘 − 24 DIP 空隙 − 固定按钮预留；固定按钮预留取保守值 200 DIP（实测约 170–180），宁可少摆一个图标也不能压到时钟。一次最多 8 个位，还有收不下的图标时留一个位置给下箭头。
+- 左键激活对应主窗口，右键原生菜单（打开 / 固定到顶栏或从顶栏移除 / 退出）；**不转发原始托盘消息**，因此有主窗口时「退出」只发 `WM_CLOSE`，没有主窗口的托盘应用（如 Clash）按可执行路径终止进程。固定状态写回 `topbar.json` 并立即生效。
+- 下箭头打开与日历/快捷设置同一套液态玻璃 flyout，内容是 8 列小图标网格（不是文字列表）；左键激活并收起，右键弹上面的有限菜单，内容随扫描结果实时更新。
+
 ### NVIDIA overlay profile（当前手动阶段）
 
 当前阶段程序始终以桌面层窗口运行；NVIDIA overlay 由本地手动写入的 per-app profile 关闭，不在程序启动阶段修改 NVIDIA 配置。
@@ -114,9 +149,12 @@ cmd/m0probe              Windows 原生行为探针（AppBar、工作区、全�
 cmd/m0probe-bar          MyGo 顶栏 + flyout 焦点探针
 cmd/notifyprobe          通知探针（拉取/监听/删除/清空/跳转/横幅抑制与还原）
 internal/taskbar         任务栏快照、auto-hide、工作区 fallback、guard、状态文件和恢复
-internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、右上角通知卡片、显示器/DPI
-internal/ui              WallpaperRoot / BarRoot / MenuRoot、快捷设置/通知/WiFi/蓝牙/音量面板和玻璃组件
-internal/ui/assets       状态栏、网络、音量、电池和菜单图标 SVG 资源
+internal/desktop         壁纸窗口、顶栏窗口、AppBar、全屏策略、菜单 flyout、右上角通知卡片、显示器/DPI、底部 Dock、吸入动画、托盘扫描与动作
+internal/dock            底部 Dock 的持久化配置（dock.json）与布局常量
+internal/appwin          运行中应用窗口枚举、激活/最小化/关闭/启动、回收站查询与打开
+internal/tray            托盘图标读取（含 Windows 常驻项）、陈旧项过滤与图标解码
+internal/ui              WallpaperRoot / BarRoot / MenuRoot / DockRoot / GenieOverlayView、快捷设置/通知/WiFi/蓝牙/音量面板和玻璃组件
+internal/ui/assets       状态栏、网络、音量、电池、菜单、回收站和 Dock 图标 SVG 资源
 internal/sysinfo         性能指标采样与事件驱动的音量/电池/网络状态
 internal/notify          系统通知中心监听快照、单条删除/清空、新增通知广播
 internal/system          系统设置页打开、AUMID 应用启动、通知横幅抑制与还原
@@ -165,6 +203,8 @@ docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 12. `--safe-mode` 不隐藏任务栏、不注册 AppBar，只创建壁纸和 topmost 顶栏，用于排查问题。
 
 退出入口：顶部状态栏菜单 →「退出 Gesktop」；不注册退出快捷键。
+
+`OnBeforeQuit` 里和策略一起停掉的还有 Dock 轮询、吸入动画与托盘扫描（`DockController.Stop`、`TrayScanner.Stop`）。三者都不注册 AppBar，因此不需要在退出时注销任何系统预留。
 
 ## 安全与可靠性边界
 
@@ -216,6 +256,11 @@ docs/NVIDIA_OVERLAY_PROFILE.md  NVIDIA overlay profile 手动配置与回滚
 20. 状态文件损坏时 fail-safe 显示任务栏并退出；
 21. 已应用 `Gesktop` NVIDIA profile 时，全屏模式反复打开/关闭菜单不再出现 Alt+Z 提示；
 22. 通知权限允许后右下角横幅被抑制、右上角卡片正常展示/自动关闭/点击跳转；权限被拒时横幅保持系统原样，列表显示“无法读取通知”。
+23. Dock 出现在底部居中、宽度随图标数变化，最大化窗口仍铺到屏幕底（Dock 不预留底部工作区）；
+24. 任意全屏策略下 Dock 隐藏、退出全屏恢复，顶栏仍按 `mediaTopBar` 独立决定；
+25. Dock 左键切换窗口、右键菜单（关闭/常驻/新窗口）、拖拽排序与拖到分割线切换常驻，重启后 `dock.json` 保持；
+26. 顶栏只直接显示常驻（Pinned 或 Windows `IsPromoted`）图标，其余收进扩展；托盘条不越过中间时钟、与时间留有空隙；下箭头打开液态玻璃小图标网格，左键激活、右键「打开/固定/退出」生效，退出后该图标消失；
+27. 窗口最小化/恢复时播放吸入动画，期间系统不额外播一次最小化/恢复动画；没有快照时退回普通切换。
 
 ## 文档维护规则
 

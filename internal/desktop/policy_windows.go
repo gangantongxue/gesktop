@@ -22,6 +22,8 @@ type PolicyOptions struct {
 	ConfigPath string
 	// OnBarHidden 在顶栏因全屏应用隐藏后调用，用于 SPI fallback 把工作区恢复整屏。
 	OnBarHidden func()
+	// Dock 是底部 Dock；任意全屏策略下都隐藏，与顶栏是否保留无关。
+	Dock *DockController
 }
 
 // PolicyEngine 监听前台窗口、评估全屏策略，并在主线程应用顶栏显示状态。
@@ -217,6 +219,8 @@ func (e *PolicyEngine) loop() {
 	lastPolicy := PolicyNormal
 	manual := manualAuto
 	visible := e.opts.Bar != nil && e.opts.Bar.Visible()
+	dockVisible := dockVisibleFor(lastPolicy, manual)
+	targetDock := dockVisible
 
 	for {
 		select {
@@ -241,9 +245,10 @@ func (e *PolicyEngine) loop() {
 				manual = manualAuto
 			}
 			want := barVisibleFor(lastPolicy, e.cfg, manual)
-			if want != visible {
-				e.apply(want, lastPolicy)
-				visible = want
+			dockWant := dockVisibleFor(lastPolicy, manual)
+			if want != visible || dockWant != dockVisible {
+				e.apply(want, dockWant, lastPolicy)
+				visible, dockVisible = want, dockWant
 			}
 		case <-debounceC:
 			debounceC = nil
@@ -273,9 +278,12 @@ func (e *PolicyEngine) loop() {
 			}
 
 			want := barVisibleFor(policy, e.cfg, manual)
-			if want != visible {
-				if applyC == nil || targetVisible != want {
-					targetVisible = want
+			dockWant := dockVisibleFor(policy, manual)
+			// 顶栏在媒体全屏下可能保持显示，但 Dock 仍要跟着策略收起，
+			// 因此只要有一方的目标变了就要排一次 apply。
+			if want != visible || dockWant != dockVisible {
+				if applyC == nil || targetVisible != want || targetDock != dockWant {
+					targetVisible, targetDock = want, dockWant
 					delay := 150 * time.Millisecond
 					if want {
 						delay = 500 * time.Millisecond
@@ -288,9 +296,9 @@ func (e *PolicyEngine) loop() {
 			}
 		case <-applyC:
 			applyC = nil
-			if targetVisible != visible {
-				e.apply(targetVisible, lastPolicy)
-				visible = targetVisible
+			if targetVisible != visible || targetDock != dockVisible {
+				e.apply(targetVisible, targetDock, lastPolicy)
+				visible, dockVisible = targetVisible, targetDock
 			}
 		case <-candidateC:
 			debounceC = resetTimer(debounce, 0)
@@ -300,9 +308,17 @@ func (e *PolicyEngine) loop() {
 	}
 }
 
-func (e *PolicyEngine) apply(visible bool, policy Policy) {
+func (e *PolicyEngine) apply(visible, dockVisible bool, policy Policy) {
 	mygo.RunOnMain(func() {
-		if e.stopped.Load() || e.opts.Bar == nil {
+		if e.stopped.Load() {
+			return
+		}
+		// Dock 只跟全屏策略走：任意全屏下都收起来，退出全屏恢复；
+		// 顶栏仍按 MediaTopBar 决定是否保留。
+		if e.opts.Dock != nil {
+			e.opts.Dock.SetHidden(!dockVisible)
+		}
+		if e.opts.Bar == nil {
 			return
 		}
 		if visible {
@@ -335,6 +351,18 @@ func barVisibleFor(policy Policy, cfg PolicyConfig, manual manualMode) bool {
 	default:
 		return true
 	}
+}
+
+// dockVisibleFor 决定底部 Dock 是否显示：只有普通状态才显示，
+// 手动覆盖（Ctrl+Alt+B）与顶栏一致地优先于策略。
+func dockVisibleFor(policy Policy, manual manualMode) bool {
+	switch manual {
+	case manualForceShow:
+		return true
+	case manualForceHide:
+		return false
+	}
+	return policy == PolicyNormal
 }
 
 func resetTimer(t *time.Timer, d time.Duration) <-chan time.Time {

@@ -7,10 +7,10 @@ import (
 
 	"gesktop/internal/sysinfo"
 	"gesktop/internal/topbar"
+	"gesktop/internal/tray"
 	"gesktop/internal/ui/components"
 	"gesktop/internal/wallpaper"
 
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -186,6 +186,18 @@ type BarView struct {
 	OnVolume        func(ui.Rect)
 	OnSettings      func(ui.Rect)
 	OnNotifications func(ui.Rect)
+
+	// TrayItems 是最近一次扫到的溢出托盘图标，由扫描器在主线程写入。
+	TrayItems []tray.Item
+	// OnTrayOpen 左键：激活托盘图标对应应用的主窗口。
+	OnTrayOpen func(tray.Item)
+	// OnTrayMenu 右键：弹出该图标的有限菜单。
+	OnTrayMenu func(tray.Item)
+	// OnTrayExpand 点下箭头：展开完整列表；参数是箭头按钮的锚点矩形。
+	OnTrayExpand func(ui.Rect)
+
+	// clockRight 是时钟右缘的屏幕 DIP 横坐标。时钟居中，托盘条必须停在它之外。
+	clockRight float32
 }
 
 // Render 绘制壁纸顶部裁剪、液态玻璃顶栏以及左中右三组内容。
@@ -207,10 +219,7 @@ func (v *BarView) Render(c *ui.Context) {
 		menuIcon = menuWhite
 	}
 
-	barSpec := components.ToolbarSpec()
-	barSpec.Style = glass.Clear
-	barSpec.Tint = ui.RGBA(255, 255, 255, 0.3)
-	barSpec.Radius = 10
+	barSpec := barGlassSpec(10)
 
 	ui.Column(c).Fill().Children(func() {
 		components.GlassSurface(c, barSpec, func(c *ui.Context) {
@@ -241,9 +250,12 @@ func (v *BarView) Render(c *ui.Context) {
 					}
 				})
 
-				// 右区：网络、音量、电池、设置、消息。
+				// 右区：托盘溢出图标、网络、音量、电池、设置、消息。
 				ui.Row(c).Attach(ui.AnchorRight, ui.AnchorRight).
 					Height(barItemHeight).AlignItems(ui.Center).Gap(2).Children(func() {
+					// 托盘条排在最左，位置紧贴时钟右侧；必须在 renderClock 之后。
+					v.renderTrayStrip(c)
+
 					network := networkIcon(snap)
 					v.renderIcon(c, network, networkTooltip(snap), func(r ui.Rect) {
 						if v.OnWiFi != nil {
@@ -324,6 +336,9 @@ func (v *BarView) renderClock(c *ui.Context) {
 		ui.Text(c, label).FontSize(12)
 	})
 	b.Attach(ui.AnchorCenter, ui.AnchorCenter)
+	// 时钟居中在屏幕中线上；记下它的右缘，托盘条据此给自己留位置。
+	// barButton 左右各 5 DIP 内边距，所以按钮比文字宽 10。
+	v.clockRight = v.barWidth(c)/2 + (estimateTextWidth(label, 12)+10)/2
 	if b.Clicked() && v.OnCalendar != nil {
 		v.OnCalendar(b.Bounds())
 	}

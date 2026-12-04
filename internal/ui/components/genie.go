@@ -547,6 +547,10 @@ type GenieState struct {
 	fx      *genieEffect
 	glass   Spec
 	trigger ui.Element
+	// once 非 nil 时处于一次性播放（窗口快照吸入/倒放），与菜单开合状态机互斥。
+	once    bool
+	onceTo  float32
+	onceEnd bool
 }
 
 // NewGenieState 创建一份 Genie 状态与复用的着色器效果。初始 t=1，让第一次
@@ -638,6 +642,43 @@ func (s *GenieState) Animating() bool { return s.t > 0 }
 
 // Progress 返回当前形变进度：0 为正常，1 为完全吸入。
 func (s *GenieState) Progress() float32 { return s.t }
+
+// SetGlass 换掉形变使用的玻璃预设；窗口快照要用它指定收束圆角，
+// 而不是面板预设的 22 DIP。
+func (s *GenieState) SetGlass(spec Spec) {
+	if s != nil {
+		s.glass = spec.normalized()
+	}
+}
+
+// StartOnce 让形变从 from 一次性走到 to，用于窗口快照的吸入（0→1）与
+// 倒放（1→0）。它与 Sync/Commit 的菜单开合状态机互斥：播完前不要再调用
+// 那两个方法。trigger 只承载 AnimateTo 的动画通道，不参与锚点计算——
+// 收束点由 GenieSpec.AnchorX/AnchorY 给出，因为触发元素在另一个窗口里。
+func (s *GenieState) StartOnce(trigger ui.Element, from, to float32) {
+	if s == nil {
+		return
+	}
+	s.once, s.onceEnd = true, false
+	s.onceTo = to
+	s.t = trigger.Jump(genieKey, from)
+}
+
+// StepOnce 推进一次性播放，返回当前进度与是否已到终点。
+func (s *GenieState) StepOnce(trigger ui.Element, spec GenieSpec) (float32, bool) {
+	if s == nil {
+		return 1, true
+	}
+	if !s.once {
+		return s.t, s.onceEnd
+	}
+	s.t = trigger.AnimateTo(genieKey, s.onceTo, spec.animation(s.onceTo))
+	if s.t == s.onceTo || trigger.Arrived(genieKey) {
+		s.once, s.onceEnd = false, true
+		return s.t, true
+	}
+	return s.t, false
+}
 
 // genieEffect 每帧把进度与玻璃参数写入 uniform；帧请求由 AnimateTo 负责，
 // 静息时不请求。

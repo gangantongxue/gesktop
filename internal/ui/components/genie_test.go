@@ -11,6 +11,70 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// TestGenieStateOneShot 覆盖窗口快照吸入用的一次性播放入口：
+// 从起点跳到终点、中途不停帧、到点后报告完成，之后不再推进。
+func TestGenieStateOneShot(t *testing.T) {
+	state := NewGenieState()
+	spec := GenieSpec{
+		Duration:  120 * time.Millisecond,
+		Direction: GenieDown,
+		AnchorX:   100,
+		AnchorY:   110,
+	}
+
+	var (
+		started  bool
+		arrived  bool
+		progress float32
+	)
+	tt := ui.NewTester(func(c *ui.Context) {
+		box := ui.Box(c).Key("snapshot").Fill()
+		if !started {
+			started = true
+			state.StartOnce(box, 0, 1)
+		}
+		Genie(box, state, spec)
+		_, done := state.StepOnce(box, spec)
+		progress = state.Progress()
+		if done {
+			arrived = true
+		}
+	}, 200, 120)
+
+	tt.Frame()
+	if progress != 0 {
+		t.Fatalf("first frame progress = %v, want 0 (jump to the start)", progress)
+	}
+	if arrived {
+		t.Fatal("one-shot reported done on its first frame")
+	}
+	if !tt.FramePending() {
+		t.Fatal("one-shot asked for no frame")
+	}
+
+	tt.Advance(spec.Duration / 2)
+	if arrived {
+		t.Fatal("one-shot reported done halfway through")
+	}
+	if progress <= 0 || progress >= 1 {
+		t.Fatalf("midway progress = %v, want strictly between 0 and 1", progress)
+	}
+	if !tt.FramePending() {
+		t.Fatal("one-shot stopped asking for frames before its duration")
+	}
+
+	tt.Advance(spec.Duration)
+	if !arrived {
+		t.Fatal("one-shot never arrived at its target")
+	}
+	if progress < 0.99 {
+		t.Fatalf("final progress = %v, want ~1", progress)
+	}
+	if tt.FramePending() {
+		t.Fatal("one-shot keeps asking for frames after it ends")
+	}
+}
+
 func TestGenieSpecNormalized(t *testing.T) {
 	d := DefaultGenieSpec()
 	if got := (GenieSpec{}).normalized(); got != d {

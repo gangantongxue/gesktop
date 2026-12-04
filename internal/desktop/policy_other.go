@@ -7,6 +7,7 @@ type PolicyOptions struct {
 	Bar         *BarAppBar
 	ConfigPath  string
 	OnBarHidden func()
+	Dock        *DockController
 }
 
 // PolicyEngine 在非 Windows 平台上不做全屏检测。

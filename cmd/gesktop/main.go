@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"gesktop/internal/desktop"
+	"gesktop/internal/dock"
 	"gesktop/internal/logging"
 	"gesktop/internal/notify"
 	"gesktop/internal/sysinfo"
 	"gesktop/internal/system"
 	"gesktop/internal/taskbar"
 	"gesktop/internal/topbar"
+	"gesktop/internal/tray"
 	desktopui "gesktop/internal/ui"
 	"gesktop/internal/wallpaper"
 
@@ -118,6 +120,9 @@ func runApp(safeMode bool) {
 		toasts          *desktop.ToastPresenter
 		sampler         *sysinfo.Sampler
 		bar             *mygo.Window
+		dockWin         *mygo.Window
+		dockCtl         *desktop.DockController
+		trayScanner     *desktop.TrayScanner
 		wallpaperWindow *mygo.Window
 		quitting        atomic.Bool
 	)
@@ -136,6 +141,12 @@ func runApp(safeMode bool) {
 		}
 		if sampler != nil {
 			sampler.Stop()
+		}
+		if trayScanner != nil {
+			trayScanner.Stop()
+		}
+		if dockCtl != nil {
+			dockCtl.Stop()
 		}
 		// AppBar 必须在窗口销毁前注销，否则 Explorer 可能残留顶部工作区预留。
 		if appBar != nil {
@@ -193,6 +204,8 @@ func runApp(safeMode bool) {
 
 		cfg := topbar.Load(dataDir)
 		barView.Config = cfg
+
+		dockCfg := dock.Load(dataDir)
 
 		// 采样器在独立 goroutine 中运行，值变化时只让顶栏重绘。
 		sampler = sysinfo.NewSampler(time.Duration(cfg.Metrics.IntervalMS)*time.Millisecond, func() {
@@ -264,11 +277,26 @@ func runApp(safeMode bool) {
 				if bar != nil {
 					bar.Invalidate()
 				}
+				if dockWin != nil {
+					dockWin.Invalidate()
+				}
 			},
 			Quit: func() { mygo.App.Quit() },
 		}
 
 		bar = desktop.NewBarWindow(ui.View(barView.Render), mon)
+
+		// Dock 是独立的置顶透明悬浮窗，不注册 AppBar、不预留工作区。
+		dockView := &desktopui.DockView{}
+		dockWin = desktop.NewDockWindow(ui.View(dockView.Render))
+		dockCtl = desktop.NewDockController(dockWin, dockView, mon, dataDir, dockCfg)
+
+		menuActions.DockEnabled = dockCtl.Enabled
+		menuActions.ToggleDock = func() bool {
+			dockCtl.SetEnabled(!dockCtl.Enabled())
+			return dockCtl.Enabled()
+		}
+
 		popup = desktop.NewPopupManager(bar, menuActions, cfg, sampler.Snapshot, barView.ScreenW, barView.ScreenH)
 
 		barView.OnMenu = func(r ui.Rect) { popup.Toggle(desktop.PopupMainMenu, r) }
@@ -278,9 +306,47 @@ func runApp(safeMode bool) {
 		barView.OnSettings = func(r ui.Rect) { popup.Toggle(desktop.PopupQuickSettings, r) }
 		barView.OnNotifications = func(r ui.Rect) { popup.Toggle(desktop.PopupNotifications, r) }
 
+		// 托盘图标：Windows 里设为常驻的图标和配置 Pinned 直接显示，其余收进扩展弹层。
+		toggleTrayPin := func(it tray.Item, pinned bool) {
+			cfg := barView.Config
+			if !cfg.Tray.SetPinned(it.Exe, pinned) {
+				return
+			}
+			if err := topbar.Save(dataDir, cfg); err != nil {
+				slog.Warn("save topbar tray pins", "err", err)
+			}
+			barView.Config = cfg
+			if bar != nil {
+				bar.Invalidate()
+			}
+			if popup != nil {
+				popup.Invalidate()
+			}
+		}
+		barView.OnTrayOpen = desktop.OpenTrayApp
+		barView.OnTrayMenu = func(it tray.Item) {
+			desktop.TrayMenu(bar, it, barView.Config.Tray, toggleTrayPin)
+		}
+		barView.OnTrayExpand = func(r ui.Rect) { popup.ToggleTrayOverflow(r) }
+		popup.SetTraySource(
+			func() []tray.Item { return barView.TrayOverflow() },
+			desktop.OpenTrayApp,
+			func(it tray.Item) {
+				desktop.TrayMenu(bar, it, barView.Config.Tray, toggleTrayPin)
+			},
+		)
+		trayScanner = desktop.NewTrayScanner(barView, bar, func() {
+			if popup != nil {
+				popup.Invalidate()
+			}
+		})
+		trayScanner.Start()
+
 		if safeMode {
 			desktop.PlaceBarTop(bar, mon)
 			bar.ShowInactive()
+			// 安全模式只是不动任务栏；Dock 不注册 AppBar，照常可用。
+			dockCtl.Start()
 			slog.Info("safe mode: taskbar unchanged, AppBar not registered")
 			return
 		}
@@ -289,6 +355,9 @@ func runApp(safeMode bool) {
 		toasts = desktop.NewToastPresenter(bar, barView.ScreenW, barView.ScreenH)
 		toasts.Start()
 		startBannerSuppression(dataDir)
+
+		// Dock 在 AppBar 之后启动：它不参与工作区预留，只跟随策略显隐。
+		dockCtl.Start()
 
 		appBar = desktop.NewBarAppBar(bar, desktop.AppBarCallbacks{
 			OnHide: func() {
@@ -307,6 +376,9 @@ func runApp(safeMode bool) {
 				}
 				if toasts != nil {
 					toasts.SetScreenSize(barView.ScreenW, barView.ScreenH)
+				}
+				if dockCtl != nil {
+					dockCtl.SetMonitor(m)
 				}
 				bar.Invalidate()
 			},
@@ -337,6 +409,7 @@ func runApp(safeMode bool) {
 		policy, err = desktop.StartPolicyEngine(desktop.PolicyOptions{
 			Bar:        appBar,
 			ConfigPath: policyFile,
+			Dock:       dockCtl,
 			OnBarHidden: func() {
 				if err := taskbar.ApplyFullWorkAreaIfSPI(stateFile); err != nil {
 					slog.Warn("apply SPI full work area", "err", err)

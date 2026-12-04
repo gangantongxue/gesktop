@@ -18,7 +18,11 @@ const devGCItem = true
 // MenuActions 是顶栏菜单项对应的主流程动作。
 type MenuActions struct {
 	RefreshWallpaper func()
-	Quit             func()
+	// DockEnabled 返回 Dock 当前是否显示，供「显示 Dock」菜单项画勾。
+	DockEnabled func() bool
+	// ToggleDock 切换 Dock 显示，返回切换后是否显示。
+	ToggleDock func() bool
+	Quit       func()
 }
 
 // MenuBackdrop 描述 flyout 的背景来源。
@@ -44,11 +48,11 @@ const (
 	menuPadding    = 6
 )
 
-// MenuContentHeight 返回三个（或关闭开发菜单后两个）菜单项加内边距的实际高度。
+// MenuContentHeight 返回菜单项加内边距的实际高度。
 func MenuContentHeight() int {
-	items := 2
+	items := 3
 	if devGCItem {
-		items = 3
+		items = 4
 	}
 	return menuPadding*2 + items*menuItemHeight + (items-1)*menuGap
 }
@@ -170,6 +174,17 @@ func (v *MenuView) Render(c *ui.Context) {
 					v.RequestClose(c)
 				})
 			}
+			if v.Actions.ToggleDock != nil {
+				checked := false
+				if v.Actions.DockEnabled != nil {
+					checked = v.Actions.DockEnabled()
+				}
+				v.checkItem(c, "显示 Dock", checked, func() {
+					v.Actions.ToggleDock()
+					// 菜单高度随勾选不变，但仍要重绘一次让勾立即出现。
+					v.RequestClose(c)
+				})
+			}
 			v.item(c, "退出 Gesktop", func() {
 				if v.Actions.Quit != nil {
 					v.Actions.Quit()
@@ -200,6 +215,25 @@ func (v *MenuView) item(c *ui.Context, label string, action func()) {
 	// ButtonBase 只提供点击/焦点语义，不绘制 label；文字必须作为子元素。
 	b.Children(func() {
 		ui.Text(c, label).TextColor(t.Text).FontWeight(500)
+	})
+	if b.Hovered() {
+		b.Background(t.SurfaceHover)
+	}
+	if b.Clicked() && action != nil {
+		action()
+	}
+}
+
+// checkItem 画一个可勾选的菜单项：勾在右侧，和系统菜单一致。
+func (v *MenuView) checkItem(c *ui.Context, label string, checked bool, action func()) {
+	t := c.Theme()
+	b := ui.ButtonBase(c).Label(label).FillWidth().Height(menuItemHeight).
+		Padding(0, 10).Radius(8).Justify(ui.SpaceBetween).TextColor(t.Text)
+	b.Children(func() {
+		ui.Text(c, label).TextColor(t.Text).FontWeight(500)
+		if checked {
+			ui.Image(c, iconCheck).Size(16, 16).TextColor(t.Text)
+		}
 	})
 	if b.Hovered() {
 		b.Background(t.SurfaceHover)

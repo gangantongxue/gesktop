@@ -136,6 +136,12 @@
 │  - 正常/最大化：从 y=32 开始，底部到屏幕底              │
 │  - 无边框全屏：用 rcMonitor，顶栏 topmost 覆盖           │
 ├─────────────────────────────────────────────────────┤
+│ Dock (独立 HWND，底部居中悬浮)                          │
+│  - WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE│
+│  - 不注册 AppBar、不预留底部工作区                       │
+│  - 宽度随图标数变化，SetWindowPos 重新居中               │
+│  - 任意全屏策略下隐藏                                   │
+├─────────────────────────────────────────────────────┤
 │ Wallpaper Window (现有全屏窗口)                        │
 │  - Frameless | FullScreen | HWND_BOTTOM               │
 │  - DisableFocus                                       │

@@ -12,6 +12,7 @@ import (
 	"gesktop/internal/sysinfo"
 	"gesktop/internal/system"
 	"gesktop/internal/topbar"
+	"gesktop/internal/tray"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -19,6 +20,73 @@ import (
 // panelRoot 统一弹层内容根容器的内边距与间距，避免各面板单独维护导致不一致。
 func panelRoot(c *ui.Context, children func()) {
 	ui.Column(c).Fill().Padding(26, 14, 18, 14).Gap(10).Children(children)
+}
+
+// 扩展托盘弹层的图标网格参数：8 列、28 DIP 的格子，小图标不抢视觉。
+const (
+	trayPopupColumns = 8
+	trayPopupTile    = 28
+	trayPopupGap     = 6
+	trayPopupIcon    = 20
+)
+
+// BuildTrayOverflow 返回扩展托盘弹层的构建函数：小图标网格，而不是文字列表。
+// items 每帧重新读取，应用启停或固定状态变化后弹层内容自动更新。
+func BuildTrayOverflow(items func() []tray.Item, onOpen, onMenu func(tray.Item)) func(*ui.Context) {
+	return func(c *ui.Context) {
+		list := items()
+		ui.Column(c).Fill().Padding(14).Children(func() {
+			if len(list) == 0 {
+				secondaryText(c, "没有可显示的托盘图标", 11)
+				return
+			}
+			ui.Scroll(c).FillWidth().MaxHeight(340).Scrollbars(false).Children(func() {
+				ui.Column(c).FillWidth().Gap(trayPopupGap).Children(func() {
+					for start := 0; start < len(list); start += trayPopupColumns {
+						end := min(start+trayPopupColumns, len(list))
+						ui.Row(c).FillWidth().Gap(trayPopupGap).Justify(ui.Center).Children(func() {
+							for _, it := range list[start:end] {
+								trayOverflowButton(c, it, onOpen, onMenu)
+							}
+						})
+					}
+				})
+			})
+		})
+	}
+}
+
+// trayOverflowButton 画扩展弹层里的单个小图标：左键激活，右键弹有限菜单。
+func trayOverflowButton(c *ui.Context, it tray.Item, onOpen, onMenu func(tray.Item)) {
+	tip := it.Label()
+	b := ui.ButtonBase(c).Key("tray-overflow:"+it.ID).
+		Size(trayPopupTile, trayPopupTile).Radius(8).Padding(0).Shrink(0).
+		Justify(ui.Center).AlignItems(ui.Center).
+		Tooltip(tip).Description(tip)
+	if b.Hovered() {
+		if c.Theme().Dark {
+			b.Background(ui.RGBA(255, 255, 255, 0.12))
+		} else {
+			b.Background(ui.RGBA(0, 0, 0, 0.06))
+		}
+	}
+	b.Children(func() {
+		if it.Icon != nil {
+			ui.Image(c, it.Icon).Size(trayPopupIcon, trayPopupIcon).Radius(6)
+			return
+		}
+		ui.Box(c).Size(trayPopupIcon, trayPopupIcon).Radius(6).
+			Background(c.Theme().Surface).Justify(ui.Center).AlignItems(ui.Center).
+			Children(func() {
+				ui.Text(c, initial(it.Exe)).FontSize(12)
+			})
+	})
+	if b.Clicked() && onOpen != nil {
+		onOpen(it)
+	}
+	if b.RightClicked() && onMenu != nil {
+		onMenu(it)
+	}
 }
 
 // BuildCalendar 返回日历弹层的内容构建函数。
